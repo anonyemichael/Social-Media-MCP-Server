@@ -19,7 +19,6 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import selectinload
 
 from src.adapters import get_adapter
-from src.adapters.base import AdapterError
 from src.config import Settings, get_settings
 from src.db import (
     AuditActor,
@@ -654,8 +653,10 @@ def create_app() -> FastAPI:
                 code_verifier=str(state_data["verifier"]),
                 redirect_uri=redirect_uri,
             )
-        except AdapterError as exc:
-            logger.warning("OAuth callback failed for %s: %s", plat.value, exc)
+        except Exception as exc:
+            logger.warning(
+                "OAuth callback failed for %s (%s)", plat.value, type(exc).__name__
+            )
             resp = RedirectResponse(url=f"/dashboard?error={plat.value}_oauth_failed", status_code=303)
             resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
             return resp
