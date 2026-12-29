@@ -15,6 +15,7 @@ from src.adapters.base import (
     PublishOutcomeUnknown,
     PublishResult,
     RefreshedTokens,
+    TransientPublishError,
     raise_for_platform_response,
 )
 from src.db import Platform, PostQueue, SocialAccount, StagedMedia, utcnow
@@ -24,6 +25,7 @@ AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
 CHANNELS_URL = "https://www.googleapis.com/youtube/v3/channels"
 UPLOAD_URL = "https://www.googleapis.com/upload/youtube/v3/videos"
+UPLOAD_CHUNK_SIZE = 8 * 1024 * 1024  # Google requires non-final chunks in 256 KiB multiples.
 
 
 class YouTubeAdapter(BaseSocialAdapter):
@@ -108,6 +110,75 @@ class YouTubeAdapter(BaseSocialAdapter):
             expires_at=expires_at,
         )
 
+    async def _upload_resumable(
+        self,
+        client: httpx.AsyncClient,
+        upload_uri: str,
+        access_token: str,
+        file_bytes: bytes,
+        mime_type: str,
+    ) -> httpx.Response:
+        total_size = len(file_bytes)
+        offset = 0
+        no_progress_attempts = 0
+        while offset < total_size:
+            chunk_end_exclusive = min(offset + UPLOAD_CHUNK_SIZE, total_size)
+            chunk = file_bytes[offset:chunk_end_exclusive]
+            response = await client.put(
+                upload_uri,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": mime_type,
+                    "Content-Length": str(len(chunk)),
+                    "Content-Range": (
+                        f"bytes {offset}-{chunk_end_exclusive - 1}/{total_size}"
+                    ),
+                },
+                content=chunk,
+            )
+            raise_for_platform_response(
+                response,
+                "YouTube video binary upload",
+                ambiguous_on_server_error=True,
+            )
+
+            if response.status_code == 308:
+                received_range = response.headers.get("Range")
+                if not received_range:
+                    no_progress_attempts += 1
+                    if no_progress_attempts > 3:
+                        raise TransientPublishError(
+                            "YouTube resumable upload made no progress after repeated attempts."
+                        )
+                    continue
+                try:
+                    last_received = int(received_range.rsplit("-", 1)[1])
+                except (IndexError, ValueError) as exc:
+                    raise PublishOutcomeUnknown(
+                        "YouTube returned an invalid resumable upload range."
+                    ) from exc
+                next_offset = last_received + 1
+                if next_offset <= offset or next_offset > chunk_end_exclusive:
+                    raise PublishOutcomeUnknown(
+                        "YouTube returned an inconsistent resumable upload range."
+                    )
+                offset = next_offset
+                no_progress_attempts = 0
+                continue
+
+            if response.status_code in {200, 201}:
+                if chunk_end_exclusive != total_size:
+                    raise PublishOutcomeUnknown(
+                        "YouTube finalized the upload before all media bytes were sent."
+                    )
+                return response
+
+            raise PermanentPublishError(
+                f"YouTube resumable upload returned unexpected HTTP {response.status_code}."
+            )
+
+        raise PublishOutcomeUnknown("YouTube upload ended without a final video response.")
+
     async def publish(
         self,
         access_token: str,
@@ -154,22 +225,17 @@ class YouTubeAdapter(BaseSocialAdapter):
                     )
 
                 try:
-                    put_resp = await client.put(
+                    put_resp = await self._upload_resumable(
+                        client,
                         upload_uri,
-                        headers={
-                            "Authorization": f"Bearer {access_token}",
-                            "Content-Type": media.mime_type,
-                            "Content-Length": str(len(file_bytes)),
-                        },
-                        content=file_bytes,
+                        access_token,
+                        file_bytes,
+                        media.mime_type,
                     )
                 except (httpx.ReadTimeout, httpx.WriteTimeout) as exc:
                     raise PublishOutcomeUnknown(
                         "YouTube upload timed out; the remote upload outcome is unknown."
                     ) from exc
-                raise_for_platform_response(
-                    put_resp, "YouTube video binary upload", ambiguous_on_server_error=True
-                )
                 data = put_resp.json()
 
             video_id = str(data.get("id", ""))
