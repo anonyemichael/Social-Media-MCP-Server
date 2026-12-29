@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import uuid
-
 from datetime import timedelta
+import uuid
 
 import httpx
 import pytest

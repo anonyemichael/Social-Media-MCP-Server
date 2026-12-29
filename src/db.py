@@ -142,7 +142,13 @@ class PostQueue(Base):
     __table_args__ = (
         Index("ix_post_queue_status_scheduled", "status", "scheduled_for_utc"),
         Index("ix_post_queue_account_status_published", "account_id", "status", "published_at"),
-        Index("ix_post_queue_account_status_updated_id", "account_id", "status", "updated_at", "id"),
+        Index(
+            "ix_post_queue_account_status_updated_id",
+            "account_id",
+            "status",
+            "updated_at",
+            "id",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
