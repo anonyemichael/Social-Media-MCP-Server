@@ -137,6 +137,8 @@ class OAuthJWTVerifier:
     async def verify_token(self, token: str) -> dict[str, Any]:
         if not token:
             raise AuthError("Missing bearer token.")
+        if len(token) > 16_384:
+            raise AuthError("Bearer token exceeds the maximum accepted size.")
 
         try:
             header = jwt.get_unverified_header(token)
@@ -159,7 +161,7 @@ class OAuthJWTVerifier:
         jwk_match = next(
             (
                 k for k in jwks.get("keys", [])
-                if k.get("kid") == kid
+                if isinstance(k, dict) and k.get("kid") == kid
                 and k.get("use", "sig") == "sig"
                 and k.get("alg", alg) == alg
                 and ((alg.startswith("RS") and k.get("kty") == "RSA")
@@ -172,7 +174,7 @@ class OAuthJWTVerifier:
             jwk_match = next(
                 (
                     k for k in jwks.get("keys", [])
-                    if k.get("kid") == kid
+                    if isinstance(k, dict) and k.get("kid") == kid
                     and k.get("use", "sig") == "sig"
                     and k.get("alg", alg) == alg
                     and ((alg.startswith("RS") and k.get("kty") == "RSA")
@@ -183,8 +185,8 @@ class OAuthJWTVerifier:
         if jwk_match is None:
             raise AuthError("Signing key (kid) not found in JWKS.")
 
-        public_key = self._build_key_from_jwk(jwk_match)
         try:
+            public_key = self._build_key_from_jwk(jwk_match)
             claims = jwt.decode(
                 token,
                 key=public_key,
@@ -198,7 +200,7 @@ class OAuthJWTVerifier:
                 },
                 leeway=30,
             )
-        except jwt.PyJWTError as exc:
+        except (jwt.PyJWTError, ValueError, TypeError) as exc:
             raise AuthError("Token validation failed.") from exc
 
         token_issuer = claims.get("iss")
