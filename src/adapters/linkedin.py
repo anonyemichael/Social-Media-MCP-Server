@@ -97,7 +97,7 @@ class LinkedInAdapter(BaseSocialAdapter):
             )
             if resp.status_code >= 400:
                 raise TokenRefreshError(
-                    f"LinkedIn token refresh failed (HTTP {resp.status_code}): {resp.text[:300]}"
+                    f"LinkedIn token refresh failed (HTTP {resp.status_code})."
                 )
             data = resp.json()
         expires_at = utcnow() + timedelta(seconds=int(data.get("expires_in", 60 * 86400)))
