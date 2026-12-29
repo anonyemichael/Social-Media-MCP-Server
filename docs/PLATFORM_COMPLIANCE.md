@@ -57,6 +57,7 @@ Official references:
 - Calls Query Creator Info before each Direct Post. The latest creator privacy options and interaction restrictions are authoritative; do not assume a global default is available to every creator.
 - The configured `TIKTOK_PRIVACY_LEVEL` must be one of the creator's returned `privacy_level_options`. If it is not, publishing must stop with an actionable error rather than silently choosing another visibility.
 - The dashboard now requires an explicit human confirmation for TikTok Direct Post approval. This confirms the user intends the queued content to be sent to TikTok; it does not constitute TikTok's platform audit or user consent for unrelated processing.
+- **Remaining Direct Post UI gap:** the current dashboard does not yet render a per-post selector populated from the latest `privacy_level_options`; it uses the configured `TIKTOK_PRIVACY_LEVEL` and rejects it when unavailable. It also does not expose the creator's current comment/Duet/Stitch settings as editable controls. The adapter now honors creator-disabled interactions, but this UI gap must be closed before claiming full Content Sharing Guidelines or audit compliance.
 - Interaction restrictions returned by TikTok must be respected. The adapter must not re-enable comments, Duet or Stitch when the creator has disabled them.
 - `FILE_UPLOAD` sends video bytes to TikTok's upload URL. `PULL_FROM_URL` and photo publishing require an HTTPS URL on a domain/prefix verified for the app.
 - A completed upload-to-inbox/draft state is not reported as a published post.
