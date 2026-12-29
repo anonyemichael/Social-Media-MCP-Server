@@ -370,7 +370,14 @@ def get_session_factory() -> sessionmaker[Session]:
     if _session_factory is None:
         from src.config import get_settings
 
-        configure_database(get_settings().database_url)
+        settings = get_settings()
+        configure_database(
+            settings.database_url,
+            pool_size=settings.db_pool_size,
+            max_overflow=settings.db_max_overflow,
+            pool_timeout=settings.db_pool_timeout_seconds,
+            pool_recycle=settings.db_pool_recycle_seconds,
+        )
     assert _session_factory is not None
     return _session_factory
 
