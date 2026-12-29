@@ -10,7 +10,7 @@ from typing import Any
 from workers import asgi, env
 
 import src.config as app_config
-from cloudflare.runtime_config import build_settings_values
+from runtime_config import build_settings_values
 from src.config import Settings
 
 
