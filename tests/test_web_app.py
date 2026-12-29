@@ -297,3 +297,6 @@ def test_ambiguous_publish_can_be_marked_published_after_verification(
         assert saved.platform_post_id == "tweet_123"
         assert saved.published_url == "https://x.com/example/status/tweet_123"
         assert saved.published_at is not None
+        attempt = session.query(PublishAttempt).filter_by(queue_id=uuid.UUID(queue_id)).one()
+        assert attempt.state == "published"
+        assert attempt.platform_post_id == "tweet_123"
