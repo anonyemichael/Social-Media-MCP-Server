@@ -15,13 +15,13 @@ request_id_var: ContextVar[str] = ContextVar("request_id", default="-")
 job_id_var: ContextVar[str] = ContextVar("job_id", default="-")
 
 _SECRET_PATTERNS = (
-    re.compile(r"(?i)(authorization\\s*[:=]\\s*bearer\\s+)[^\\s,;]+"),
+    re.compile(r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+"),
     re.compile(
-        r"(?i)([\\"']?(?:access[_-]?token|refresh[_-]?token|client[_-]?secret|"
-        r"api[_-]?key|password|passwd|cookie|session(?:_?id)?)[\\"']?\\s*[:=]\\s*)"
-        r"([\\"']?)[^\\s,;\\"']+"
+        r"(?i)((?:access[_-]?token|refresh[_-]?token|client[_-]?secret|"
+        r"api[_-]?key|password|passwd|cookie|session(?:_?id)?)\s*[:=]\s*)"
+        r"[^\s,;]+"
     ),
-    re.compile(r"(?i)([?&](?:access_token|refresh_token|token|code)=)[^&#\\s]+"),
+    re.compile(r"(?i)([?&](?:access_token|refresh_token|token|code)=)[^&#\s]+"),
 )
 
 
@@ -29,10 +29,7 @@ def redact_secrets(value: str) -> str:
     """Redact common credential forms before text reaches a log sink."""
     redacted = value
     for pattern in _SECRET_PATTERNS:
-        if pattern.groups == 2:
-            redacted = pattern.sub(r"\\1\\2[REDACTED]", redacted)
-        else:
-            redacted = pattern.sub(r"\\1[REDACTED]", redacted)
+        redacted = pattern.sub(r"\1[REDACTED]", redacted)
     return redacted
 
 
