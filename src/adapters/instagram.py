@@ -104,10 +104,7 @@ class InstagramAdapter(BaseSocialAdapter):
                     "fb_exchange_token": refresh_token,
                 },
             )
-            if resp.status_code >= 400:
-                raise TokenRefreshError(
-                    f"Meta token refresh failed (HTTP {resp.status_code})."
-                )
+            raise_for_platform_response(resp, "Meta token refresh")
             data = resp.json()
         expires_at = utcnow() + timedelta(seconds=int(data.get("expires_in", 60 * 86400)))
         return RefreshedTokens(
@@ -172,7 +169,7 @@ class InstagramAdapter(BaseSocialAdapter):
                 f"{self._graph_base}/{ig_user_id}/media_publish",
                 data={"creation_id": creation_id, "access_token": access_token},
             )
-            raise_for_platform_response(pub_resp, "Instagram media publish")
+            raise_for_platform_response(pub_resp, "Instagram media publish", ambiguous_on_server_error=True)
             pub_data = pub_resp.json()
             media_id = str(pub_data.get("id", ""))
             if not media_id:
