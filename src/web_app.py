@@ -15,7 +15,7 @@ from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, Respo
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from mcp.server.transport_security import TransportSecuritySettings
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import selectinload
 
 from src.adapters import get_adapter
@@ -28,6 +28,7 @@ from src.db import (
     PublishAttempt,
     QueueStatus,
     SocialAccount,
+    WorkerHeartbeat,
     ensure_utc,
     get_engine,
     get_session,
@@ -35,6 +36,7 @@ from src.db import (
     utcnow,
 )
 from src.mcp_server import mcp
+from src.observability import RequestTimer, configure_logging, new_request_id, request_id_var
 from src.security import (
     AuthError,
     OAuthJWTVerifier,
@@ -142,6 +144,7 @@ def _serialize_post(post: PostQueue) -> dict[str, Any]:
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    configure_logging(settings.log_level)
 
     # Ensure MCPServer accepts requests behind Caddy / public domain without 421 errors.
     # Create the ASGI app first so mcp.session_manager is initialized before lifespan runs.
@@ -166,6 +169,25 @@ def create_app() -> FastAPI:
         version="0.1.0",
         lifespan=app_lifespan,
     )
+
+    @app.middleware("http")
+    async def request_context_middleware(request: Request, call_next: Any) -> Response:
+        request_id = new_request_id(request.headers.get("x-request-id"))
+        context_token = request_id_var.set(request_id)
+        timer = RequestTimer()
+        try:
+            response = await call_next(request)
+            response.headers["X-Request-ID"] = request_id
+            logger.info(
+                "http_request_completed method=%s path=%s status_code=%s duration_ms=%s",
+                request.method,
+                request.url.path,
+                response.status_code,
+                timer.elapsed_ms(),
+            )
+            return response
+        finally:
+            request_id_var.reset(context_token)
 
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Any) -> Response:
@@ -231,6 +253,28 @@ def create_app() -> FastAPI:
     async def root() -> RedirectResponse:
         return RedirectResponse(url="/dashboard", status_code=302)
 
+    @app.get("/health/live")
+    async def health_live() -> dict[str, str]:
+        """Liveness probe: process is running; no dependency calls are made."""
+        return {"status": "alive"}
+
+    @app.get("/health/ready")
+    async def health_ready() -> Response:
+        """Readiness probe: require a successful database round trip."""
+        try:
+            with get_engine().connect() as conn:
+                conn.execute(text("SELECT 1"))
+        except Exception:
+            logger.exception("readiness_check_failed dependency=database")
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "database": False},
+            )
+        return JSONResponse(
+            status_code=200,
+            content={"status": "ready", "database": True},
+        )
+
     @app.get("/health")
     async def health() -> dict[str, Any]:
         current_settings = get_settings()
@@ -246,6 +290,52 @@ def create_app() -> FastAPI:
             "database": db_ok,
             "dry_run": current_settings.dry_run,
             "auth_enabled": not current_settings.auth_disabled,
+        }
+
+    @app.get("/ops/metrics")
+    async def operational_metrics(
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        """Return safe operational counters; this endpoint is admin-authenticated."""
+        now = utcnow()
+        stale_before = now - timedelta(seconds=settings.worker_heartbeat_stale_seconds)
+        with get_session() as session:
+            queue_counts = {
+                status.value: int(count)
+                for status, count in session.execute(
+                    select(PostQueue.status, func.count(PostQueue.id)).group_by(
+                        PostQueue.status
+                    )
+                ).all()
+            }
+            attempt_counts = {
+                state: int(count)
+                for state, count in session.execute(
+                    select(PublishAttempt.state, func.count(PublishAttempt.id)).group_by(
+                        PublishAttempt.state
+                    )
+                ).all()
+            }
+            workers = session.execute(
+                select(WorkerHeartbeat).order_by(WorkerHeartbeat.worker_id)
+            ).scalars().all()
+            worker_status = [
+                {
+                    "worker_id": worker.worker_id,
+                    "last_seen_at": ensure_utc(worker.last_seen_at).isoformat(),
+                    "started_at": ensure_utc(worker.started_at).isoformat(),
+                    "processed_count": worker.processed_count,
+                    "last_error": worker.last_error,
+                    "healthy": ensure_utc(worker.last_seen_at) >= stale_before,
+                }
+                for worker in workers
+            ]
+        return {
+            "generated_at_utc": now.isoformat(),
+            "queue_by_status": queue_counts,
+            "publish_attempts_by_state": attempt_counts,
+            "workers": worker_status,
+            "worker_stale_after_seconds": settings.worker_heartbeat_stale_seconds,
         }
 
     @app.get("/.well-known/oauth-protected-resource")
