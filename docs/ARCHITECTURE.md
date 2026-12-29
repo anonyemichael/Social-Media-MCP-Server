@@ -1,0 +1,70 @@
+# Architecture
+
+## Overview
+
+The project is a self-hosted social publishing system with four main parts:
+
+1. **MCP interface** — exposes tools to AI clients over Streamable HTTP.
+2. **FastAPI application** — handles MCP transport, OAuth callbacks, health checks, and the admin dashboard.
+3. **PostgreSQL database** — stores connected accounts, staged-media metadata, scheduled posts, and audit events.
+4. **Publishing worker** — claims approved posts, refreshes tokens, uploads media, applies retries and rate limits, and records results.
+
+Media files are stored in an S3-compatible object store such as Cloudflare R2. The database stores media metadata and object keys rather than media bytes.
+
+## Publishing flow
+
+1. An AI client stages media and drafts a post.
+2. The server validates the draft for the selected platform.
+3. A valid draft enters the review queue as `pending_review`.
+4. A reviewer approves or rejects it.
+5. The worker claims approved posts whose scheduled time has arrived.
+6. The worker publishes through the matching platform adapter and records the outcome.
+
+Keep `DRY_RUN=true` during setup and testing. A dry run is a simulation, not proof that a platform accepted a real post.
+
+## Main components
+
+| Location | Responsibility |
+| --- | --- |
+| `src/web_app.py` | FastAPI routes, MCP mounting, OAuth callbacks, dashboard |
+| `src/mcp_server.py` | MCP tool definitions and review-queue operations |
+| `src/worker.py` | Background publishing loop, job claiming, retries |
+| `src/db.py` | SQLAlchemy models, database engine, sessions, audit logging |
+| `src/config.py` | Environment-backed application settings |
+| `src/security.py` | Token encryption, OAuth/JWT verification, security helpers |
+| `src/storage.py` | Media staging and S3/R2 storage abstraction |
+| `src/validators.py` | Platform-specific draft validation |
+| `src/adapters/` | One adapter per supported social platform |
+| `src/templates/` | Jinja2 dashboard and login templates |
+| `alembic/` | Database schema migrations |
+| `tests/` | Automated tests and shared fixtures |
+| `scripts/` | Secret generation and deployment preflight checks |
+| `.github/workflows/` | CI and repository automation |
+| `docs/` | Architecture and operational documentation |
+
+## Runtime boundaries
+
+- Run the API and publishing worker as separate processes.
+- Run database migrations before starting application processes.
+- Keep media bytes in object storage; do not place them in PostgreSQL.
+- Keep platform-specific API behavior inside `src/adapters/`.
+- Keep configuration in environment variables and never commit real credentials.
+- PostgreSQL is the production database target. SQLite is used by the automated test suite.
+
+## Platform adapters
+
+The adapter registry in `src/adapters/__init__.py` maps each platform enum to its implementation: YouTube, TikTok, Instagram, X, and LinkedIn.
+
+Shared upload, polling, token-refresh, and error behavior belongs in `src/adapters/base.py`. Platform-specific endpoints and payloads belong in the corresponding adapter module.
+
+## Database and worker guarantees
+
+The worker uses PostgreSQL row locking with `SKIP LOCKED` when claiming due posts, allowing multiple PostgreSQL-backed worker instances to claim different jobs. The SQLite path exists for unit testing and uses a guarded update instead.
+
+Network uploads and long-running platform polling should happen outside database transactions. Keep transactions short and preserve the claim-before-publish state transition when changing worker behavior.
+
+## Deployment
+
+The current Docker Compose setup runs PostgreSQL, a migration process, the FastAPI/MCP application, the publisher worker, and Caddy. See [Deployment Guide](DEPLOYMENT.md).
+
+The deployment files describe the current container-based setup; they do not guarantee that a particular hosting provider's free tier can run the API and long-lived worker reliably.
