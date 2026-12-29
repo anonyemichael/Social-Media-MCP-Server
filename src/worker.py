@@ -161,7 +161,9 @@ def _has_account_rate_capacity(
         reserved_count = session.execute(
             select(func.count(PostQueue.id)).where(
                 PostQueue.account_id == account_id,
-                PostQueue.status == QueueStatus.PUBLISHING,
+                PostQueue.status.in_(
+                    {QueueStatus.PUBLISHING, QueueStatus.RECONCILIATION_REQUIRED}
+                ),
                 PostQueue.updated_at >= window_start,
                 or_(
                     PostQueue.updated_at < current.updated_at,
