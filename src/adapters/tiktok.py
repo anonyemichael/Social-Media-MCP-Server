@@ -12,7 +12,6 @@ from src.adapters.base import (
     PermanentPublishError,
     PublishResult,
     RefreshedTokens,
-    TokenRefreshError,
     poll_until_ready,
     raise_for_platform_response,
 )
@@ -151,7 +150,7 @@ class TikTokAdapter(BaseSocialAdapter):
                     "source_info": source_info,
                 }
                 init_resp = await client.post(VIDEO_INIT_URL, headers=headers, json=init_payload)
-                raise_for_platform_response(init_resp, "TikTok video init")
+                raise_for_platform_response(init_resp, "TikTok video init", ambiguous_on_server_error=True)
                 init_body = init_resp.json()
                 err = init_body.get("error", {})
                 if err.get("code") not in (None, "ok"):
@@ -186,7 +185,7 @@ class TikTokAdapter(BaseSocialAdapter):
                         headers=headers,
                         json={"publish_id": publish_id},
                     )
-                    raise_for_platform_response(st_resp, "TikTok publish status")
+                    raise_for_platform_response(st_resp, "TikTok publish status", ambiguous_on_server_error=True)
                     payload = st_resp.json()
                     status = payload.get("data", {}).get("status", "PROCESSING_UPLOAD")
                     return str(status), payload
