@@ -222,7 +222,7 @@ async def _download_media_safely_impl(
                 total = 0
                 try:
                     with os.fdopen(fd, "wb") as handle:
-                        async for chunk in resp.aiter_raw(chunk_size=65_536):
+                        async for chunk in resp.aiter_bytes(chunk_size=65_536):
                             total += len(chunk)
                             if total > max_bytes:
                                 raise MediaDownloadError(
