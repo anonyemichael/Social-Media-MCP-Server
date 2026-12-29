@@ -414,7 +414,10 @@ def create_app() -> FastAPI:
             if post.platform == Platform.TIKTOK.value and tiktok_consent != "confirmed":
                 raise HTTPException(
                     status_code=400,
-                    detail="Confirm that this content should be sent to TikTok before approving Direct Post.",
+                    detail=(
+                        "Confirm that this content should be sent to TikTok "
+                        "before approving Direct Post."
+                    ),
                 )
             if post.status != QueueStatus.PENDING_REVIEW:
                 raise HTTPException(
