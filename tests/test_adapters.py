@@ -323,7 +323,7 @@ async def test_tiktok_photo_direct_post_uses_verified_domain_and_creator_options
 
     assert result.platform_post_id == "photo_123"
     assert result.published_url == (
-        f"https://www.tiktok.com/@{account.handle.lstrip('@')}/video/photo_123"
+        f"https://www.tiktok.com/@{account.handle.lstrip('@')}/photo/photo_123"
     )
     assert init_payload["post_mode"] == "DIRECT_POST"
     assert init_payload["media_type"] == "PHOTO"
