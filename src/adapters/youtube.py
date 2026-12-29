@@ -15,7 +15,6 @@ from src.adapters.base import (
     PublishOutcomeUnknown,
     PublishResult,
     RefreshedTokens,
-    TokenRefreshError,
     raise_for_platform_response,
 )
 from src.db import Platform, PostQueue, SocialAccount, StagedMedia, utcnow
