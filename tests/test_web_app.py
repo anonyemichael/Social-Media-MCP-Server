@@ -87,6 +87,10 @@ def test_dashboard_login_csrf_and_approve_flow(
         assert redir.headers["location"] == "/login"
 
         # Login form issues a short-lived pre-authentication CSRF cookie/token.
+        missing_login_csrf = client.post(
+            "/login", data={"admin_token": "test-admin-secret-token"}
+        )
+        assert missing_login_csrf.status_code == 422
         login_page = client.get("/login")
         login_csrf = _extract_login_csrf(login_page.text)
 
