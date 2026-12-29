@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import timezone
-from email.utils import parsedate_to_datetime
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -69,7 +68,7 @@ def raise_for_platform_response(resp: httpx.Response, context: str) -> None:
     if resp.status_code < 400:
         return
     message = f"{context} failed (HTTP {resp.status_code})."
-    if resp.status_code == 429 or resp.status_code >= 500:
+    if resp.status_code in {408, 425, 429} or resp.status_code >= 500:
         retry_after: int | None = None
         header = resp.headers.get("Retry-After")
         if header:
@@ -104,7 +103,7 @@ async def poll_until_ready(
         if state in ready_states:
             return payload
         if state in failed_states:
-            raise PermanentPublishError(f"{context} failed with state={state!r}: {payload}")
+            raise PermanentPublishError(f"{context} failed with state={state!r}.")
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             raise TransientPublishError(
@@ -184,6 +183,10 @@ async def ensure_fresh_token(
     dry_run: bool = False,
 ) -> str:
     """Return a valid plaintext access token, refreshing atomically if expiring soon."""
+    if session.get_bind().dialect.name == "postgresql":
+        # Serialize refresh-token rotation so replicas cannot race and invalidate
+        # one another when a provider rotates refresh tokens.
+        session.refresh(account, with_for_update=True)
     expires_at = ensure_utc(account.token_expires_at)
     threshold = utcnow() + timedelta(minutes=buffer_minutes)
     if expires_at is not None and expires_at > threshold:
