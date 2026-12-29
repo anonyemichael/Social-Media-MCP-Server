@@ -25,6 +25,7 @@ from src.db import (
 from src.security import SSRFBlockedError
 from src.storage import MediaError, S3R2Storage, StorageBackend
 from src.storage import stage_media_from_url as _stage_media
+from src.tenant import current_owner_sub
 from src.validators import validate_post_content
 
 mcp = MCPServer("social-media-mcp-queue")
@@ -79,11 +80,15 @@ def _token_health(expires_at: datetime) -> str:
 
 @mcp.tool()
 def list_connected_handles() -> list[dict[str, Any]]:
-    """List all active connected social media accounts and their OAuth token health."""
+    """List active social accounts belonging only to the authenticated tenant."""
+    owner_sub = current_owner_sub()
     with get_session() as session:
         stmt = (
             select(SocialAccount)
-            .where(SocialAccount.is_active.is_(True))
+            .where(
+                SocialAccount.is_active.is_(True),
+                SocialAccount.owner_sub == owner_sub,
+            )
             .order_by(SocialAccount.platform, SocialAccount.handle)
         )
         accounts = session.execute(stmt).scalars().all()
@@ -109,6 +114,7 @@ async def stage_media_from_url(
     """Download media from a public HTTP/HTTPS URL, inspect metadata, and stage in R2/S3."""
     settings = get_settings()
     try:
+        owner_sub = current_owner_sub()
         mtype = MediaType(media_type)
         with get_session() as session:
             staged = await _stage_media(
@@ -118,6 +124,7 @@ async def stage_media_from_url(
                 media_type=mtype,
                 max_bytes=settings.max_media_bytes,
             )
+            staged.owner_sub = owner_sub
             log_audit(
                 session,
                 AuditActor.MCP_AI,
@@ -153,13 +160,19 @@ def validate_post_draft(
 ) -> dict[str, Any]:
     """Dry-run validate a post draft against platform text, title, and media rules."""
     try:
+        owner_sub = current_owner_sub()
         acct_uuid = _parse_uuid(account_id, "account_id")
         media_uuid = _parse_uuid(media_id, "media_id") if media_id else None
-    except ValueError as exc:
+    except (ValueError, PermissionError) as exc:
         return {"valid": False, "errors": [str(exc)], "warnings": []}
 
     with get_session() as session:
-        account = session.get(SocialAccount, acct_uuid)
+        account = session.execute(
+            select(SocialAccount).where(
+                SocialAccount.id == acct_uuid,
+                SocialAccount.owner_sub == owner_sub,
+            )
+        ).scalar_one_or_none()
         if not account or not account.is_active:
             return {
                 "valid": False,
@@ -168,7 +181,12 @@ def validate_post_draft(
             }
         media: StagedMedia | None = None
         if media_uuid is not None:
-            media = session.get(StagedMedia, media_uuid)
+            media = session.execute(
+                select(StagedMedia).where(
+                    StagedMedia.id == media_uuid,
+                    StagedMedia.owner_sub == owner_sub,
+                )
+            ).scalar_one_or_none()
             if not media:
                 return {
                     "valid": False,
@@ -198,20 +216,31 @@ def queue_post_for_review(
     """Queue a validated post as 'pending_review' for human approval before publishing."""
     settings = get_settings()
     try:
+        owner_sub = current_owner_sub()
         acct_uuid = _parse_uuid(account_id, "account_id")
         media_uuid = _parse_uuid(media_id, "media_id") if media_id else None
         scheduled_dt = _parse_future_iso(scheduled_for_iso)
-    except ValueError as exc:
+    except (ValueError, PermissionError) as exc:
         return {"ok": False, "error": str(exc)}
 
     with get_session() as session:
-        account = session.get(SocialAccount, acct_uuid)
+        account = session.execute(
+            select(SocialAccount).where(
+                SocialAccount.id == acct_uuid,
+                SocialAccount.owner_sub == owner_sub,
+            )
+        ).scalar_one_or_none()
         if not account or not account.is_active:
             return {"ok": False, "error": f"Active social account not found: {account_id}"}
 
         media: StagedMedia | None = None
         if media_uuid is not None:
-            media = session.get(StagedMedia, media_uuid)
+            media = session.execute(
+                select(StagedMedia).where(
+                    StagedMedia.id == media_uuid,
+                    StagedMedia.owner_sub == owner_sub,
+                )
+            ).scalar_one_or_none()
             if not media:
                 return {"ok": False, "error": f"Staged media not found: {media_id}"}
 
@@ -270,7 +299,8 @@ def list_review_queue(
     status: str = "pending_review",
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    """List queued posts filtered by status, ordered by scheduled_for_utc ascending."""
+    """List the authenticated tenant's queued posts filtered by status."""
+    owner_sub = current_owner_sub()
     try:
         queue_status = QueueStatus(status.lower())
     except ValueError:
@@ -281,7 +311,11 @@ def list_review_queue(
     with get_session() as session:
         stmt = (
             select(PostQueue)
-            .where(PostQueue.status == queue_status)
+            .join(SocialAccount, SocialAccount.id == PostQueue.account_id)
+            .where(
+                PostQueue.status == queue_status,
+                SocialAccount.owner_sub == owner_sub,
+            )
             .order_by(PostQueue.scheduled_for_utc.asc())
             .limit(clamped_limit)
         )
@@ -318,13 +352,21 @@ def edit_queued_post(
 ) -> dict[str, Any]:
     """Edit caption, title, or scheduled time for a post in pending_review or approved state."""
     try:
+        owner_sub = current_owner_sub()
         post_uuid = _parse_uuid(queue_id, "queue_id")
         new_sched = _parse_future_iso(scheduled_for_iso) if scheduled_for_iso else None
-    except ValueError as exc:
+    except (ValueError, PermissionError) as exc:
         return {"ok": False, "error": str(exc)}
 
     with get_session() as session:
-        post = session.get(PostQueue, post_uuid)
+        post = session.execute(
+            select(PostQueue)
+            .join(SocialAccount, SocialAccount.id == PostQueue.account_id)
+            .where(
+                PostQueue.id == post_uuid,
+                SocialAccount.owner_sub == owner_sub,
+            )
+        ).scalar_one_or_none()
         if not post:
             return {"ok": False, "error": f"Queued post not found: {queue_id}"}
         if post.status not in {QueueStatus.PENDING_REVIEW, QueueStatus.APPROVED}:
@@ -395,12 +437,20 @@ def approve_or_reject_post(
         }
 
     try:
+        owner_sub = current_owner_sub()
         post_uuid = _parse_uuid(queue_id, "queue_id")
-    except ValueError as exc:
+    except (ValueError, PermissionError) as exc:
         return {"ok": False, "error": str(exc)}
 
     with get_session() as session:
-        post = session.get(PostQueue, post_uuid)
+        post = session.execute(
+            select(PostQueue)
+            .join(SocialAccount, SocialAccount.id == PostQueue.account_id)
+            .where(
+                PostQueue.id == post_uuid,
+                SocialAccount.owner_sub == owner_sub,
+            )
+        ).scalar_one_or_none()
         if not post:
             return {"ok": False, "error": f"Queued post not found: {queue_id}"}
 
@@ -447,12 +497,20 @@ def get_queued_post(queue_id: str) -> dict[str, Any]:
     Returns no OAuth credentials, provider tokens, storage keys, or internal database data.
     """
     try:
+        owner_sub = current_owner_sub()
         post_uuid = _parse_uuid(queue_id, "queue_id")
-    except ValueError as exc:
+    except (ValueError, PermissionError) as exc:
         return {"ok": False, "error": {"code": "invalid_argument", "message": str(exc)}}
 
     with get_session() as session:
-        post = session.get(PostQueue, post_uuid)
+        post = session.execute(
+            select(PostQueue)
+            .join(SocialAccount, SocialAccount.id == PostQueue.account_id)
+            .where(
+                PostQueue.id == post_uuid,
+                SocialAccount.owner_sub == owner_sub,
+            )
+        ).scalar_one_or_none()
         if post is None:
             return {
                 "ok": False,
@@ -489,13 +547,15 @@ def list_staged_media(limit: int = 20, offset: int = 0) -> dict[str, Any]:
     are never exposed. Use the returned media_id when validating or queuing a draft.
     """
     try:
+        owner_sub = current_owner_sub()
         page_size, page_offset = _page_bounds(limit, offset)
-    except ValueError as exc:
+    except (ValueError, PermissionError) as exc:
         return {"ok": False, "error": {"code": "invalid_argument", "message": str(exc)}}
 
     with get_session() as session:
         stmt = (
             select(StagedMedia)
+            .where(StagedMedia.owner_sub == owner_sub)
             .order_by(StagedMedia.created_at.desc(), StagedMedia.id.desc())
             .offset(page_offset)
             .limit(page_size + 1)
@@ -542,14 +602,17 @@ def list_post_history(
     not provider analytics; platform metric snapshots are not fabricated.
     """
     try:
+        owner_sub = current_owner_sub()
         page_size, page_offset = _page_bounds(limit, offset)
         account_uuid = _parse_uuid(account_id, "account_id") if account_id else None
         queue_status = QueueStatus(status.lower()) if status else None
-    except (ValueError, AttributeError) as exc:
+    except (ValueError, AttributeError, PermissionError) as exc:
         return {"ok": False, "error": {"code": "invalid_argument", "message": str(exc)}}
 
     with get_session() as session:
-        stmt = select(PostQueue)
+        stmt = select(PostQueue).join(
+            SocialAccount, SocialAccount.id == PostQueue.account_id
+        ).where(SocialAccount.owner_sub == owner_sub)
         if queue_status is not None:
             stmt = stmt.where(PostQueue.status == queue_status)
         if account_uuid is not None:
