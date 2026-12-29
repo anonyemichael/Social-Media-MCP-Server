@@ -52,6 +52,7 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 SESSION_COOKIE_NAME = "social_mcp_admin"
 OAUTH_STATE_COOKIE_NAME = "social_mcp_oauth_state"
+LOGIN_CSRF_COOKIE_NAME = "social_mcp_login_csrf"
 logger = logging.getLogger("social_mcp.web_app")
 
 
@@ -266,16 +267,37 @@ def create_app() -> FastAPI:
     async def login_page(request: Request) -> Response:
         if _get_admin_session(request):
             return RedirectResponse(url="/dashboard", status_code=303)
-        return templates.TemplateResponse(request, "login.html", {"error": None})
+        csrf_token = secrets.token_urlsafe(32)
+        response = templates.TemplateResponse(
+            request, "login.html", {"error": None, "login_csrf_token": csrf_token}
+        )
+        current_settings = get_settings()
+        response.set_cookie(
+            LOGIN_CSRF_COOKIE_NAME,
+            csrf_token,
+            httponly=True,
+            samesite="strict",
+            secure=current_settings.cookie_secure,
+            max_age=600,
+            path="/login",
+        )
+        return response
 
     @app.post("/login", response_class=HTMLResponse)
-    async def login_submit(request: Request, admin_token: str = Form(...)) -> Response:
+    async def login_submit(
+        request: Request,
+        admin_token: str = Form(...),
+        csrf_token: str = Form(...),
+    ) -> Response:
         current_settings = get_settings()
+        expected_csrf = request.cookies.get(LOGIN_CSRF_COOKIE_NAME, "")
+        if not expected_csrf or not secrets.compare_digest(expected_csrf, csrf_token):
+            raise HTTPException(status_code=403, detail="Invalid login CSRF token.")
         if not verify_admin_token(admin_token, current_settings.dashboard_admin_token):
             return templates.TemplateResponse(
                 request,
                 "login.html",
-                {"error": "Invalid admin token."},
+                {"error": "Invalid admin token.", "login_csrf_token": csrf_token},
                 status_code=401,
             )
         csrf = secrets.token_urlsafe(24)
@@ -285,6 +307,7 @@ def create_app() -> FastAPI:
             ttl_seconds=86400,
         )
         resp = RedirectResponse(url="/dashboard", status_code=303)
+        resp.delete_cookie(LOGIN_CSRF_COOKIE_NAME, path="/login")
         resp.set_cookie(
             SESSION_COOKIE_NAME,
             cookie_val,
