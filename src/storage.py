@@ -188,7 +188,9 @@ async def _download_media_safely_impl(
 
                 content_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
                 content_length = resp.headers.get("content-length")
-                if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                if content_length and not content_length.isdigit():
+                    raise MediaDownloadError("Media source returned an invalid Content-Length.")
+                if content_length and int(content_length) > max_bytes:
                     raise MediaDownloadError(
                         f"Media file exceeds maximum allowed size ({max_bytes} bytes)."
                     )
@@ -207,7 +209,7 @@ async def _download_media_safely_impl(
                                     f"({max_bytes} bytes)."
                                 )
                             handle.write(chunk)
-                except Exception:
+                except BaseException:
                     temp_path.unlink(missing_ok=True)
                     raise
 
@@ -333,7 +335,7 @@ def _inspect_video(file_path: Path, declared_mime: str) -> MediaMetadata:
     else:
         raise MediaInspectionError("Unsupported or unrecognized video container format.")
     declared = declared_mime.split(";", 1)[0].strip().lower()
-    if declared.startswith("video/") and declared not in {mime_type, "video/x-m4v"}:
+    if declared and declared not in {"application/octet-stream", "binary/octet-stream", mime_type, "video/x-m4v"}:
         raise MediaInspectionError(
             f"Declared video MIME type {declared!r} does not match detected content {mime_type!r}."
         )
