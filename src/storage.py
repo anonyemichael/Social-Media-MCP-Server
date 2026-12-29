@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
 from urllib.parse import urljoin, urlparse
@@ -79,11 +80,19 @@ class S3R2Storage:
         self._client = boto3.client("s3", **client_kwargs)
 
     def upload_file(self, key: str, file_path: Path, content_type: str) -> str:
+        from boto3.s3.transfer import TransferConfig
+
         self._client.upload_file(
             Filename=str(file_path),
             Bucket=self.bucket,
             Key=key,
             ExtraArgs={"ContentType": content_type},
+            Config=TransferConfig(
+                multipart_threshold=8 * 1024 * 1024,
+                multipart_chunksize=8 * 1024 * 1024,
+                max_concurrency=3,
+                use_threads=True,
+            ),
         )
         return self.get_public_or_signed_url(key)
 
@@ -119,6 +128,20 @@ class S3R2Storage:
 
     def delete_object(self, key: str) -> None:
         self._client.delete_object(Bucket=self.bucket, Key=key)
+
+    def abort_incomplete_uploads(self, older_than: datetime) -> int:
+        """Abort abandoned multipart uploads older than a UTC cutoff."""
+        aborted = 0
+        paginator = self._client.get_paginator("list_multipart_uploads")
+        for page in paginator.paginate(Bucket=self.bucket):
+            for upload in page.get("Uploads", []):
+                initiated = upload.get("Initiated")
+                if initiated is not None and initiated < older_than:
+                    self._client.abort_multipart_upload(
+                        Bucket=self.bucket, Key=upload["Key"], UploadId=upload["UploadId"]
+                    )
+                    aborted += 1
+        return aborted
 
 
 def _guess_extension(content_type: str, source_url: str, media_type: MediaType) -> str:
