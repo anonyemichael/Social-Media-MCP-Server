@@ -7,7 +7,7 @@
         {{ post.status }}
       </span>
     </div>
-    <span class="muted">Scheduled: {{ post.scheduled_for_utc }} UTC</span>
+    <span class="muted">Priority: {{ post.priority }} · Scheduled: {{ post.scheduled_for_utc }} UTC</span>
   </div>
 
   {% if post.title %}<h4 style="margin:0.25rem 0;">{{ post.title }}</h4>{% endif %}
@@ -69,6 +69,13 @@
     </form>
     {% endif %}
 
+    {% if post.status in ['pending_review', 'approved'] %}
+    <form hx-post="/dashboard/posts/{{ post.id }}/cancel" hx-target="#post-{{ post.id }}" hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button class="btn btn-err" type="submit">Cancel scheduled post</button>
+    </form>
+    {% endif %}
+
     <button class="btn btn-ghost"
             hx-get="/dashboard/posts/{{ post.id }}/audit"
             hx-target="#audit-{{ post.id }}"
@@ -86,8 +93,10 @@
       <input type="text" name="title" value="{{ post.title or '' }}" style="margin:0.25rem 0 0.5rem;">
       <label class="muted">Caption</label>
       <textarea name="caption" rows="3" style="margin:0.25rem 0 0.5rem;">{{ post.caption }}</textarea>
-      <label class="muted">Scheduled UTC</label>
+      <label class="muted">Scheduled time (UTC)</label>
       <input type="datetime-local" name="scheduled_for_utc" value="{{ post.scheduled_input }}" style="margin:0.25rem 0 0.5rem;">
+      <label class="muted">Priority (0–100)</label>
+      <input type="number" name="priority" min="0" max="100" step="1" value="{{ post.priority }}" style="margin:0.25rem 0 0.5rem;">
       <button class="btn btn-primary" type="submit">Save Changes</button>
     </form>
   </details>

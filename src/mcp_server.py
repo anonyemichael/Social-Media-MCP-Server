@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from src.config import get_settings
 from src.db import (
@@ -194,6 +196,7 @@ def queue_post_for_review(
     scheduled_for_iso: str,
     media_id: str | None = None,
     title: str | None = None,
+    priority: int = 0,
 ) -> dict[str, Any]:
     """Queue a validated post as 'pending_review' for human approval before publishing."""
     settings = get_settings()
@@ -201,6 +204,8 @@ def queue_post_for_review(
         acct_uuid = _parse_uuid(account_id, "account_id")
         media_uuid = _parse_uuid(media_id, "media_id") if media_id else None
         scheduled_dt = _parse_future_iso(scheduled_for_iso)
+        if not isinstance(priority, int) or isinstance(priority, bool) or not 0 <= priority <= 100:
+            raise ValueError("priority must be an integer between 0 and 100.")
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -228,6 +233,36 @@ def queue_post_for_review(
                 "validation": validation.to_dict(),
             }
 
+        request_fingerprint = hashlib.sha256(
+            "\\0".join(
+                [
+                    str(account.id),
+                    title.strip() if title else "",
+                    caption,
+                    str(media.id) if media else "",
+                    scheduled_dt.isoformat(),
+                    str(priority),
+                ]
+            ).encode()
+        ).hexdigest()
+        existing = session.execute(
+            select(PostQueue).where(PostQueue.request_fingerprint == request_fingerprint)
+        ).scalar_one_or_none()
+        if existing is not None:
+            return {
+                "ok": True,
+                "duplicate": True,
+                "queue_id": str(existing.id),
+                "platform": existing.platform,
+                "handle": account.handle,
+                "status": existing.status.value,
+                "scheduled_for_utc": ensure_utc(existing.scheduled_for_utc).isoformat(),
+                "review_url": (
+                    f"{settings.public_base_url}/dashboard?status=pending_review#post-{existing.id}"
+                ),
+                "warnings": validation.warnings,
+            }
+
         post = PostQueue(
             account_id=account.id,
             platform=account.platform.value,
@@ -236,9 +271,35 @@ def queue_post_for_review(
             media_id=media.id if media else None,
             scheduled_for_utc=scheduled_dt,
             status=QueueStatus.PENDING_REVIEW,
+            priority=priority,
+            request_fingerprint=request_fingerprint,
         )
         session.add(post)
-        session.flush()
+        try:
+            session.flush()
+        except IntegrityError:
+            # A concurrent identical request may win the unique fingerprint insert.
+            session.rollback()
+            existing = session.execute(
+                select(PostQueue).where(
+                    PostQueue.request_fingerprint == request_fingerprint
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                raise
+            return {
+                "ok": True,
+                "duplicate": True,
+                "queue_id": str(existing.id),
+                "platform": existing.platform,
+                "handle": account.handle,
+                "status": existing.status.value,
+                "scheduled_for_utc": ensure_utc(existing.scheduled_for_utc).isoformat(),
+                "review_url": (
+                    f"{settings.public_base_url}/dashboard?status=pending_review#post-{existing.id}"
+                ),
+                "warnings": validation.warnings,
+            }
         log_audit(
             session,
             AuditActor.MCP_AI,
@@ -249,6 +310,7 @@ def queue_post_for_review(
                 "account_id": str(account.id),
                 "scheduled_for_utc": scheduled_dt.isoformat(),
                 "has_media": media is not None,
+                "priority": priority,
             },
         )
         return {
@@ -257,6 +319,7 @@ def queue_post_for_review(
             "platform": post.platform,
             "handle": account.handle,
             "status": post.status.value,
+            "priority": post.priority,
             "scheduled_for_utc": scheduled_dt.isoformat(),
             "review_url": (
                 f"{settings.public_base_url}/dashboard?status=pending_review#post-{post.id}"
@@ -282,7 +345,12 @@ def list_review_queue(
         stmt = (
             select(PostQueue)
             .where(PostQueue.status == queue_status)
-            .order_by(PostQueue.scheduled_for_utc.asc())
+            .order_by(
+                PostQueue.priority.desc(),
+                PostQueue.scheduled_for_utc.asc(),
+                PostQueue.created_at.asc(),
+                PostQueue.id.asc(),
+            )
             .limit(clamped_limit)
         )
         posts = session.execute(stmt).scalars().all()
@@ -301,6 +369,7 @@ def list_review_queue(
                     "media_type": post.media.media_type.value if post.media else None,
                     "scheduled_for_utc": sched.isoformat() if sched else None,
                     "status": post.status.value,
+                    "priority": post.priority,
                     "retry_count": post.retry_count,
                     "published_url": post.published_url,
                     "error_message": post.error_message,
@@ -594,3 +663,46 @@ def list_post_history(
                 "next_offset": page_offset + page_size if has_more else None,
             },
         }
+
+
+@mcp.tool()
+def cancel_queued_post(queue_id: str) -> dict[str, Any]:
+    """Cancel a post that has not started publishing.
+
+    Cancellation uses a row lock on PostgreSQL to race safely with worker claims.
+    Publishing and ambiguous posts cannot be cancelled.
+    """
+    try:
+        post_uuid = _parse_uuid(queue_id, "queue_id")
+    except ValueError as exc:
+        return {"ok": False, "error": {"code": "invalid_argument", "message": str(exc)}}
+
+    with get_session() as session:
+        stmt = select(PostQueue).where(PostQueue.id == post_uuid)
+        if session.get_bind().dialect.name == "postgresql":
+            stmt = stmt.with_for_update()
+        post = session.execute(stmt).scalar_one_or_none()
+        if post is None:
+            return {
+                "ok": False,
+                "error": {"code": "not_found", "message": "Queued post was not found."},
+            }
+        if post.status not in {QueueStatus.PENDING_REVIEW, QueueStatus.APPROVED}:
+            return {
+                "ok": False,
+                "error": {
+                    "code": "invalid_state",
+                    "message": f"Cannot cancel a post in {post.status.value!r} state.",
+                },
+            }
+        previous_status = post.status.value
+        post.status = QueueStatus.CANCELLED
+        post.error_message = None
+        log_audit(
+            session,
+            AuditActor.MCP_AI,
+            "cancel_queued_post",
+            queue_id=post.id,
+            details={"previous_status": previous_status},
+        )
+        return {"ok": True, "queue_id": str(post.id), "status": post.status.value}

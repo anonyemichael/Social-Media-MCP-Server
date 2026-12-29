@@ -72,6 +72,7 @@ class QueueStatus(StrEnum):
     PENDING_REVIEW = "pending_review"
     APPROVED = "approved"
     REJECTED = "rejected"
+    CANCELLED = "cancelled"
     PUBLISHING = "publishing"
     PUBLISHED = "published"
     SIMULATED = "simulated"
@@ -141,7 +142,9 @@ class StagedMedia(Base):
 class PostQueue(Base):
     __tablename__ = "post_queue"
     __table_args__ = (
+        UniqueConstraint("request_fingerprint", name="uq_post_queue_request_fingerprint"),
         Index("ix_post_queue_status_scheduled", "status", "scheduled_for_utc"),
+        Index("ix_post_queue_status_priority_scheduled", "status", "priority", "scheduled_for_utc"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -163,6 +166,8 @@ class PostQueue(Base):
         default=QueueStatus.PENDING_REVIEW,
         index=True,
     )
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    request_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     platform_post_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     published_url: Mapped[str | None] = mapped_column(Text, nullable=True)
