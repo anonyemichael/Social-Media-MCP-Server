@@ -36,6 +36,7 @@ class Settings(BaseSettings):
     oauth_jwks_url: str = ""
     oauth_audience: str = ""
     allowed_owner_sub: str = ""
+    multi_tenant_enabled: bool = False
     oauth_required_scope: str = ""
     oauth_jwks_cache_seconds: int = Field(default=300, ge=30, le=86400)
 
@@ -178,8 +179,10 @@ class Settings(BaseSettings):
                 errors.append("OAUTH_JWKS_URL must be configured with HTTPS")
             if not self.oauth_audience:
                 errors.append("OAUTH_AUDIENCE must be configured")
-            if not self.allowed_owner_sub:
-                errors.append("ALLOWED_OWNER_SUB must be configured")
+            if not self.allowed_owner_sub and not self.multi_tenant_enabled:
+                errors.append(
+                    "ALLOWED_OWNER_SUB must be configured unless MULTI_TENANT_ENABLED=true"
+                )
             endpoint_host = (
                 urlparse(self.s3_endpoint_url).hostname if self.s3_endpoint_url else None
             )
