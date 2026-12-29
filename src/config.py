@@ -78,6 +78,38 @@ class Settings(BaseSettings):
     def strip_trailing_slash(cls, value: str) -> str:
         return value.rstrip("/")
 
+    @field_validator("oauth_issuer_url", "oauth_jwks_url")
+    @classmethod
+    def validate_oauth_urls(cls, value: str) -> str:
+        if not value:
+            return value
+        parsed = urlparse(value)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("OAuth issuer and JWKS URLs must be absolute HTTPS URLs")
+        return value
+
+    @field_validator("public_base_url")
+    @classmethod
+    def validate_public_base_url(cls, value: str) -> str:
+        parsed = urlparse(value)
+        if (
+            parsed.scheme not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("PUBLIC_BASE_URL must be a valid absolute HTTP(S) URL without credentials")
+        return value
+
     @model_validator(mode="after")
     def validate_security_configuration(self) -> "Settings":
         if self.environment == "production":
