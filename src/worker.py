@@ -290,7 +290,16 @@ async def process_claimed_post(
                 )
         return QueueStatus.SIMULATED if settings.dry_run else QueueStatus.PUBLISHED
 
-    except (PublishOutcomeUnknown, httpx.TransportError) as exc:
+    except (
+        PublishOutcomeUnknown,
+        httpx.ReadTimeout,
+        httpx.WriteTimeout,
+        httpx.ReadError,
+        httpx.WriteError,
+        httpx.RemoteProtocolError,
+        httpx.CloseError,
+        httpx.ProxyError,
+    ) as exc:
         with get_session() as session:
             post = session.get(PostQueue, post_id)
             if not post:
