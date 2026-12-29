@@ -36,8 +36,16 @@ def upgrade() -> None:
         sa.Column("source", sa.String(length=64), nullable=False),
     )
     op.create_index("ix_analytics_snapshots_captured_at", "analytics_snapshots", ["captured_at"])
-    op.create_index("ix_analytics_snapshots_account_captured", "analytics_snapshots", ["account_id", "captured_at"])
-    op.create_index("ix_analytics_snapshots_post_captured", "analytics_snapshots", ["post_queue_id", "captured_at"])
+    op.create_index(
+        "ix_analytics_snapshots_account_captured",
+        "analytics_snapshots",
+        ["account_id", "captured_at"],
+    )
+    op.create_index(
+        "ix_analytics_snapshots_post_captured",
+        "analytics_snapshots",
+        ["post_queue_id", "captured_at"],
+    )
 
 
 def downgrade() -> None:

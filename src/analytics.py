@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -52,7 +52,8 @@ async def _request(
         if response.status_code == 429 or response.status_code >= 500:
             if attempt == 2:
                 return response
-            await asyncio.sleep(_retry_after(response) if response.status_code == 429 else 0.5 * (attempt + 1))
+            delay = _retry_after(response) if response.status_code == 429 else 0.5 * (attempt + 1)
+            await asyncio.sleep(delay)
             continue
         return response
     raise AnalyticsError("Analytics provider request failed.")
@@ -99,7 +100,10 @@ async def collect_post_metrics(
                 "ids": "channel==MINE",
                 "startDate": start,
                 "endDate": datetime.now(UTC).date().isoformat(),
-                "metrics": "views,likes,comments,shares,estimatedMinutesWatched,averageViewDuration,averageViewPercentage",
+                "metrics": (
+                    "views,likes,comments,shares,estimatedMinutesWatched,"
+                    "averageViewDuration,averageViewPercentage"
+                ),
                 "filters": f"video=={post_id}",
             }
             response = await _request(
@@ -107,11 +111,15 @@ async def collect_post_metrics(
                 headers=headers, params=params,
             )
             if response.status_code in {401, 403, 404}:
-                return _result(platform, {}, status="unavailable",
-                               reason=f"YouTube Analytics access unavailable (HTTP {response.status_code}).")
+                return _result(
+                    platform, {}, status="unavailable",
+                    reason=f"YouTube Analytics access unavailable (HTTP {response.status_code}).",
+                )
             if response.status_code >= 400:
-                return _result(platform, {}, status="error",
-                               reason=f"YouTube Analytics request failed (HTTP {response.status_code}).")
+                return _result(
+                    platform, {}, status="error",
+                    reason=f"YouTube Analytics request failed (HTTP {response.status_code}).",
+                )
             data = response.json()
             names = [item.get("name") for item in data.get("columnHeaders", [])]
             rows = data.get("rows") or []
@@ -123,7 +131,9 @@ async def collect_post_metrics(
         if platform == Platform.INSTAGRAM:
             metrics = "views,reach,likes,comments,shares,saved,total_interactions"
             response = await _request(
-                client, "GET", f"https://graph.facebook.com/{settings.meta_graph_api_version}/{post_id}/insights",
+                client,
+                "GET",
+                f"https://graph.facebook.com/{settings.meta_graph_api_version}/{post_id}/insights",
                 params={
                     "metric": metrics,
                     "access_token": access_token,
@@ -134,18 +144,27 @@ async def collect_post_metrics(
                 },
             )
             if response.status_code in {401, 403, 404}:
-                return _result(platform, {}, status="unavailable",
-                               reason=f"Instagram Insights permission or metric unavailable (HTTP {response.status_code}); reconnect with approved insights access.")
+                return _result(
+                    platform, {}, status="unavailable",
+                    reason=(
+                        f"Instagram Insights permission or metric unavailable "
+                        f"(HTTP {response.status_code}); reconnect with approved insights access."
+                    ),
+                )
             if response.status_code >= 400:
-                return _result(platform, {}, status="error",
-                               reason=f"Instagram Insights request failed (HTTP {response.status_code}).")
+                return _result(
+                    platform, {}, status="error",
+                    reason=f"Instagram Insights request failed (HTTP {response.status_code}).",
+                )
             values: dict[str, Any] = {}
             for item in response.json().get("data", []):
                 points = item.get("values") or []
                 if points and isinstance(points[0], dict) and "value" in points[0]:
                     values[str(item.get("name"))] = points[0]["value"]
-            return _result(platform, values, status="partial" if values else "unavailable",
-                           reason=None if values else "Instagram returned no supported insight metrics.")
+            return _result(
+                platform, values, status="partial" if values else "unavailable",
+                reason=None if values else "Instagram returned no supported insight metrics.",
+            )
 
         if platform == Platform.TIKTOK:
             cursor: int | None = None
@@ -161,18 +180,30 @@ async def collect_post_metrics(
                     json=body,
                 )
                 if response.status_code in {401, 403, 404}:
-                    return _result(platform, {}, status="unavailable",
-                                   reason=f"TikTok video.list permission unavailable (HTTP {response.status_code}); reconnect with approved video.list access.")
+                    return _result(
+                        platform, {}, status="unavailable",
+                        reason=(
+                            f"TikTok video.list permission unavailable (HTTP {response.status_code}); "
+                            "reconnect with approved video.list access."
+                        ),
+                    )
                 if response.status_code >= 400:
-                    return _result(platform, {}, status="error",
-                                   reason=f"TikTok analytics request failed (HTTP {response.status_code}).")
+                    return _result(
+                        platform, {}, status="error",
+                        reason=f"TikTok analytics request failed (HTTP {response.status_code}).",
+                    )
                 payload = response.json()
                 if payload.get("error", {}).get("code") not in (None, "ok"):
                     code = str(payload.get("error", {}).get("code"))
-                    return _result(platform, {}, status="unavailable",
-                                   reason=f"TikTok declined analytics access (provider code {code}).")
+                    return _result(
+                        platform, {}, status="unavailable",
+                        reason=f"TikTok declined analytics access (provider code {code}).",
+                    )
                 data = payload.get("data", {})
-                found = next((item for item in data.get("videos", []) if str(item.get("id")) == post_id), None)
+                found = next(
+                    (item for item in data.get("videos", []) if str(item.get("id")) == post_id),
+                    None,
+                )
                 if found:
                     break
                 if not data.get("has_more"):
@@ -200,8 +231,10 @@ async def collect_post_metrics(
                 headers=headers, params={"tweet.fields": "public_metrics"},
             )
             if response.status_code in {401, 403, 404}:
-                return _result(platform, {}, status="unavailable",
-                               reason=f"X public metrics unavailable (HTTP {response.status_code}).")
+                return _result(
+                    platform, {}, status="unavailable",
+                    reason=f"X public metrics unavailable (HTTP {response.status_code}).",
+                )
             if response.status_code >= 400:
                 return _result(platform, {}, status="error",
                                reason=f"X metrics request failed (HTTP {response.status_code}).")
@@ -218,6 +251,9 @@ async def collect_post_metrics(
         if platform == Platform.LINKEDIN:
             return _result(
                 platform, {}, status="unavailable",
-                reason="Member-post analytics are not enabled: this app has no verified member analytics entitlement. No organization-level or inferred metrics are substituted.",
+                reason=(
+                    "Member-post analytics are not enabled: this app has no verified member "
+                    "analytics entitlement. No organization-level or inferred metrics are substituted."
+                ),
             )
     return _result(platform, {}, status="unavailable", reason="Unsupported platform.")

@@ -81,7 +81,9 @@ def register_analytics_tools(mcp: Any) -> None:
             except AdapterError:
                 return {
                     "ok": False,
-                    "error": "The platform access token could not be refreshed; reconnect the account.",
+                    "error": (
+                        "The platform access token could not be refreshed; reconnect the account."
+                    ),
                 }
 
             created: list[dict[str, Any]] = []
@@ -213,7 +215,8 @@ def register_analytics_tools(mcp: Any) -> None:
         return {
             "ok": True,
             "filters": {
-                "account_id": account_id, "platform": selected_platform.value if selected_platform else None,
+                "account_id": account_id,
+                "platform": selected_platform.value if selected_platform else None,
                 "queue_id": queue_id, "start_date": start_date, "end_date": end_date,
                 "limit": bounded_limit,
             },

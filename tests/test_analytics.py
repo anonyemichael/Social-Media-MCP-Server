@@ -4,7 +4,9 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 from src.analytics import _request, _result, collect_post_metrics
-from src.db import AnalyticsSnapshot, Platform, PostQueue, QueueStatus, SocialAccount, get_session, utcnow
+from src.db import (
+    AnalyticsSnapshot, Platform, PostQueue, QueueStatus, SocialAccount, get_session, utcnow,
+)
 
 
 def _published_post(account: SocialAccount) -> PostQueue:
