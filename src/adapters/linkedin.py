@@ -95,10 +95,7 @@ class LinkedInAdapter(BaseSocialAdapter):
                     "client_secret": self.settings.linkedin_client_secret,
                 },
             )
-            if resp.status_code >= 400:
-                raise TokenRefreshError(
-                    f"LinkedIn token refresh failed (HTTP {resp.status_code})."
-                )
+            raise_for_platform_response(resp, "LinkedIn token refresh")
             data = resp.json()
         expires_at = utcnow() + timedelta(seconds=int(data.get("expires_in", 60 * 86400)))
         return RefreshedTokens(
@@ -271,7 +268,7 @@ class LinkedInAdapter(BaseSocialAdapter):
                 headers=self._rest_headers(access_token),
                 json=body,
             )
-            raise_for_platform_response(resp, "LinkedIn create post")
+            raise_for_platform_response(resp, "LinkedIn create post", ambiguous_on_server_error=True)
 
         post_urn = resp.headers.get("x-restli-id", "") or resp.headers.get("X-RestLi-Id", "")
         if not post_urn:
