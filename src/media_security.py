@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 
@@ -42,7 +43,7 @@ class PinnedDNSAsyncTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         host = request.url.host
         port = request.url.port or (443 if request.url.scheme == "https" else 80)
-        pinned = resolve_public_ip(host, port)
+        pinned = await asyncio.to_thread(resolve_public_ip, host, port)
         headers = request.headers.copy()
         headers["host"] = request.url.netloc.decode("ascii")
         extensions = dict(request.extensions)
