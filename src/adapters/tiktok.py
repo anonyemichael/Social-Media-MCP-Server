@@ -208,7 +208,23 @@ class TikTokAdapter(BaseSocialAdapter):
                         "Video exceeds the maximum duration allowed by this TikTok creator account."
                     )
 
+                if media.media_type == MediaType.VIDEO:
+                    if media.mime_type not in {
+                        "video/mp4",
+                        "video/quicktime",
+                        "video/webm",
+                    }:
+                        raise PermanentPublishError(
+                            "TikTok video uploads support MP4, QuickTime MOV, or WebM."
+                        )
+                    if media.file_size_bytes > 4 * 1024 * 1024 * 1024:
+                        raise PermanentPublishError("TikTok videos must not exceed 4 GB.")
+
                 if media.media_type == MediaType.IMAGE:
+                    if media.width and media.width > 1080 or media.height and media.height > 1080:
+                        raise PermanentPublishError(
+                            "TikTok photo dimensions must not exceed 1080 pixels."
+                        )
                     if mode != "PULL_FROM_URL":
                         raise PermanentPublishError(
                             "TikTok photo posts require PULL_FROM_URL and a verified media domain."
@@ -244,14 +260,6 @@ class TikTokAdapter(BaseSocialAdapter):
                     else:
                         temp_path = storage.download_to_temp(media.r2_key)
                         video_bytes = temp_path.read_bytes()
-                        if media.mime_type not in {
-                            "video/mp4",
-                            "video/quicktime",
-                            "video/webm",
-                        }:
-                            raise PermanentPublishError(
-                                "TikTok video uploads support MP4, QuickTime MOV, or WebM."
-                            )
                         if len(video_bytes) <= 0:
                             raise PermanentPublishError("TikTok cannot upload an empty video.")
                         if len(video_bytes) > 4 * 1024 * 1024 * 1024:
