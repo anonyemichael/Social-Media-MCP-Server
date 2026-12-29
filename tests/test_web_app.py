@@ -344,3 +344,33 @@ def test_dashboard_can_cancel_pending_post_with_csrf(
         saved = session.get(PostQueue, uuid.UUID(queue_id))
         assert saved is not None
         assert saved.status == QueueStatus.CANCELLED
+
+
+def test_dashboard_shows_real_queue_counts_and_recent_staged_media(
+    seeded_accounts: dict[Platform, SocialAccount], sample_image: object,
+) -> None:
+    account = seeded_accounts[Platform.X]
+    with get_session() as session:
+        session.add(PostQueue(
+            account_id=account.id,
+            platform=Platform.X.value,
+            caption="Dashboard count fixture",
+            scheduled_for_utc=utcnow(),
+            status=QueueStatus.PENDING_REVIEW,
+        ))
+
+    app = create_app()
+    with TestClient(app) as client:
+        login_csrf = _extract_login_csrf(client.get("/login").text)
+        client.post(
+            "/login",
+            data={"admin_token": "test-admin-secret-token", "csrf_token": login_csrf},
+        )
+        response = client.get("/dashboard?status=pending_review")
+        assert response.status_code == 200
+        assert "Dashboard count fixture" in response.text
+        assert "Recent media library" in response.text
+        assert "image/png" in response.text
+        assert "Needs review" in response.text
+        assert "Simulation mode enabled" in response.text
+        assert "name=\"csrf_token\"" in response.text
