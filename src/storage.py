@@ -187,6 +187,7 @@ async def _download_media_safely_impl(
         follow_redirects=False,
         trust_env=False,
         transport=transport or PinnedDNSAsyncTransport(),
+        headers={"Accept-Encoding": "identity"},
     ) as client:
         for _ in range(max_redirects + 1):
             validate_external_url(current_url, resolve_dns=resolve_dns and transport is not None)
@@ -203,6 +204,9 @@ async def _download_media_safely_impl(
                         f"Failed to download media: HTTP {resp.status_code} from {current_url}"
                     )
 
+                content_encoding = resp.headers.get("content-encoding", "identity").lower()
+                if content_encoding not in {"", "identity"}:
+                    raise MediaDownloadError("Compressed HTTP media responses are not accepted.")
                 content_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
                 content_length = resp.headers.get("content-length")
                 if content_length and not content_length.isdigit():
@@ -218,7 +222,7 @@ async def _download_media_safely_impl(
                 total = 0
                 try:
                     with os.fdopen(fd, "wb") as handle:
-                        async for chunk in resp.aiter_bytes(chunk_size=65_536):
+                        async for chunk in resp.aiter_raw(chunk_size=65_536):
                             total += len(chunk)
                             if total > max_bytes:
                                 raise MediaDownloadError(
