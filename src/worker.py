@@ -7,6 +7,8 @@ import hashlib
 import logging
 import random
 import signal
+import os
+import socket
 import uuid
 from datetime import timedelta
 
@@ -29,14 +31,47 @@ from src.db import (
     PublishAttempt,
     QueueStatus,
     SocialAccount,
+    WorkerHeartbeat,
     get_session,
     log_audit,
     utcnow,
 )
 from src.security import TokenCipher
 from src.storage import S3R2Storage, StorageBackend
+from src.observability import configure_logging, job_id_var
 
 logger = logging.getLogger("social_mcp.worker")
+_WORKER_ID = f"{socket.gethostname()}:{os.getpid()}"
+
+
+def record_worker_heartbeat(
+    processed_count: int = 0,
+    last_error: str | None = None,
+    *,
+    starting: bool = False,
+) -> None:
+    """Persist a worker heartbeat without recording exception messages or secrets."""
+    now = utcnow()
+    with get_session() as session:
+        heartbeat = session.get(WorkerHeartbeat, _WORKER_ID)
+        if heartbeat is None:
+            heartbeat = WorkerHeartbeat(
+                worker_id=_WORKER_ID,
+                started_at=now,
+                last_seen_at=now,
+                processed_count=max(0, processed_count),
+                last_error=last_error,
+            )
+            session.add(heartbeat)
+        else:
+            heartbeat.last_seen_at = now
+            if not starting:
+                heartbeat.processed_count += max(0, processed_count)
+            if last_error is not None:
+                heartbeat.last_error = last_error
+            elif processed_count > 0:
+                heartbeat.last_error = None
+
 
 
 def backoff_seconds(
@@ -192,7 +227,7 @@ def _has_account_rate_capacity(
         return int(published_count) + int(reserved_count) <= max_posts_per_hour
 
 
-async def process_claimed_post(
+async def _process_claimed_post(
     post_id: uuid.UUID,
     settings: Settings,
     storage: StorageBackend,
@@ -525,6 +560,27 @@ async def process_claimed_post(
         return QueueStatus.RECONCILIATION_REQUIRED
 
 
+async def process_claimed_post(
+    post_id: uuid.UUID,
+    settings: Settings,
+    storage: StorageBackend,
+    cipher: TokenCipher | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> QueueStatus:
+    """Process a claimed post while attaching its ID to all emitted log records."""
+    token = job_id_var.set(str(post_id))
+    try:
+        return await _process_claimed_post(
+            post_id=post_id,
+            settings=settings,
+            storage=storage,
+            cipher=cipher,
+            transport=transport,
+        )
+    finally:
+        job_id_var.reset(token)
+
+
 async def run_tick(
     settings: Settings,
     storage: StorageBackend,
@@ -548,10 +604,7 @@ async def run_tick(
 async def run_worker_loop() -> None:
     """Main long-running worker loop with graceful signal handling."""
     settings = get_settings()
-    logging.basicConfig(
-        level=getattr(logging, settings.log_level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    configure_logging(settings.log_level)
     storage = S3R2Storage(settings)
     cipher = TokenCipher(settings.fernet_key) if settings.fernet_key else None
     stop_event = asyncio.Event()
@@ -564,6 +617,7 @@ async def run_worker_loop() -> None:
             # Windows event loops don't support add_signal_handler
             signal.signal(sig, lambda *_: stop_event.set())
 
+    record_worker_heartbeat(starting=True)
     logger.info(
         "Worker started (poll=%ss, dry_run=%s, max_posts_per_hour=%s)",
         settings.worker_poll_seconds,
@@ -573,10 +627,12 @@ async def run_worker_loop() -> None:
     while not stop_event.is_set():
         try:
             processed = await run_tick(settings=settings, storage=storage, cipher=cipher)
+            record_worker_heartbeat(processed_count=processed)
             if processed:
                 logger.info("Processed %d queued post(s).", processed)
                 continue
-        except Exception:
+        except Exception as exc:
+            record_worker_heartbeat(last_error=type(exc).__name__)
             logger.exception("Error during worker poll tick.")
 
         try:
@@ -584,6 +640,7 @@ async def run_worker_loop() -> None:
         except TimeoutError:
             continue
 
+    record_worker_heartbeat()
     logger.info("Worker shut down cleanly.")
 
 
