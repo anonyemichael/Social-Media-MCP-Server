@@ -180,3 +180,31 @@ def test_cleanup_removes_only_unreferenced_old_media(
         assert deleted == 1
         assert session.get(StagedMedia, media_id) is None
     assert object_key not in fake_storage.objects
+
+
+@pytest.mark.asyncio
+async def test_pinned_transport_rewrites_connection_to_validated_ip(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.media_security import PinnedDNSAsyncTransport
+
+    transport = PinnedDNSAsyncTransport()
+    captured: dict[str, httpx.Request] = {}
+
+    async def capture(request: httpx.Request) -> httpx.Response:
+        captured["request"] = request
+        return httpx.Response(200)
+
+    monkeypatch.setattr("src.media_security.resolve_public_ip", lambda host, port: "93.184.216.34")
+    monkeypatch.setattr(transport._inner, "handle_async_request", capture)
+    try:
+        response = await transport.handle_async_request(
+            httpx.Request("GET", "https://media.example.test/assets/image.png")
+        )
+        assert response.status_code == 200
+        pinned_request = captured["request"]
+        assert pinned_request.url.host == "93.184.216.34"
+        assert pinned_request.headers["host"] == "media.example.test"
+        assert pinned_request.extensions["sni_hostname"] == b"media.example.test"
+    finally:
+        await transport.aclose()
