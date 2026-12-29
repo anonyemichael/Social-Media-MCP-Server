@@ -501,6 +501,56 @@ def create_app() -> FastAPI:
             request, "_post_card.html", {"post": card, "csrf_token": admin["csrf"]}
         )
 
+    @app.post(
+        "/dashboard/posts/{queue_id}/reconcile-published",
+        response_class=HTMLResponse,
+    )
+    async def dashboard_reconcile_published(
+        request: Request,
+        queue_id: str,
+        csrf_token: str = Form(...),
+        platform_post_id: str = Form(...),
+        published_url: str = Form(default=""),
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> Response:
+        _verify_csrf(admin, csrf_token)
+        normalized_post_id = platform_post_id.strip()
+        normalized_url = published_url.strip() or None
+        if not normalized_post_id:
+            raise HTTPException(status_code=422, detail="Platform post ID is required.")
+        if normalized_url and not normalized_url.startswith("https://"):
+            raise HTTPException(status_code=422, detail="Published URL must use HTTPS.")
+
+        with get_session() as session:
+            post = session.get(
+                PostQueue,
+                _parse_queue_uuid(queue_id),
+                options=[selectinload(PostQueue.account), selectinload(PostQueue.media)],
+            )
+            if not post:
+                raise HTTPException(status_code=404, detail="Post not found.")
+            if post.status != QueueStatus.RECONCILIATION_REQUIRED:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Only posts requiring reconciliation can be marked as published.",
+                )
+            post.status = QueueStatus.PUBLISHED
+            post.platform_post_id = normalized_post_id
+            post.published_url = normalized_url
+            post.published_at = utcnow()
+            post.error_message = None
+            log_audit(
+                session,
+                AuditActor.WEB_ADMIN,
+                "post_marked_published_after_reconciliation",
+                queue_id=post.id,
+                details={"platform_post_id": normalized_post_id, "published_url": normalized_url},
+            )
+            card = _serialize_post(post)
+        return templates.TemplateResponse(
+            request, "_post_card.html", {"post": card, "csrf_token": admin["csrf"]}
+        )
+
     @app.post("/dashboard/posts/{queue_id}/edit", response_class=HTMLResponse)
     async def dashboard_edit(
         request: Request,
