@@ -13,6 +13,7 @@ from src.adapters.base import (
     PublishOutcomeUnknown,
     PublishResult,
     RefreshedTokens,
+    TransientPublishError,
     poll_until_ready,
     raise_for_platform_response,
 )
@@ -190,8 +191,11 @@ class LinkedInAdapter(BaseSocialAdapter):
                     )
                     raise_for_platform_response(put_resp, "LinkedIn video chunk upload")
                     etag = put_resp.headers.get("etag", "")
-                    if etag:
-                        etags.append(etag)
+                    if not etag:
+                        raise TransientPublishError(
+                            "LinkedIn video part upload did not return its required ETag."
+                        )
+                    etags.append(etag)
 
                 fin_resp = await client.post(
                     f"{API_BASE}/videos?action=finalizeUpload",
