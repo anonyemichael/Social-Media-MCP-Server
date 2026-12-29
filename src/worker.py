@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import random
 import signal
@@ -25,6 +26,7 @@ from src.config import Settings, get_settings
 from src.db import (
     AuditActor,
     PostQueue,
+    PublishAttempt,
     QueueStatus,
     SocialAccount,
     get_session,
@@ -66,6 +68,19 @@ def recover_stale_publishing(settings: Settings) -> int:
             stale_stmt = stale_stmt.with_for_update(skip_locked=True)
         stale_posts = session.execute(stale_stmt).scalars().all()
         for post in stale_posts:
+            # Persist uncertainty for the exact provider submission that may have
+            # reached the platform before the worker crashed.
+            attempts = session.execute(
+                select(PublishAttempt).where(
+                    PublishAttempt.queue_id == post.id,
+                    PublishAttempt.state == "started",
+                )
+            ).scalars().all()
+            for attempt in attempts:
+                attempt.state = "ambiguous"
+                attempt.finished_at = utcnow()
+                attempt.error_type = "WorkerCrashOrStaleLease"
+                attempt.error_message = "Worker stopped before the provider outcome was recorded."
             # A platform may have accepted the post before the worker crashed.
             # Never blindly republish an ambiguous outcome: require reconciliation.
             post.status = QueueStatus.RECONCILIATION_REQUIRED
@@ -224,6 +239,46 @@ async def process_claimed_post(
                 )
         return QueueStatus.APPROVED
 
+    # Persist an attempt before any provider-side publish operation. A stable key
+    # correlates retries of the same immutable queue payload, but is not advertised
+    # as provider-enforced idempotency (the supported APIs differ).
+    with get_session() as session:
+        db_post = session.get(PostQueue, post_id)
+        if db_post is None or db_post.status != QueueStatus.PUBLISHING:
+            return db_post.status if db_post is not None else QueueStatus.FAILED
+        active = session.execute(
+            select(PublishAttempt).where(
+                PublishAttempt.queue_id == post_id,
+                PublishAttempt.state == "started",
+            )
+        ).scalars().first()
+        if active is not None:
+            # A second invocation must not submit while a prior attempt is unresolved.
+            return QueueStatus.RECONCILIATION_REQUIRED
+        payload_fingerprint = hashlib.sha256(
+            "\\0".join(
+                [str(db_post.account_id), db_post.platform, db_post.title or "",
+                 db_post.caption, str(db_post.media_id or "")]
+            ).encode("utf-8")
+        ).hexdigest()
+        stable_key = hashlib.sha256(
+            f"social-publish:{db_post.id}:{payload_fingerprint}".encode("utf-8")
+        ).hexdigest()
+        previous_number = session.execute(
+            select(func.max(PublishAttempt.attempt_number)).where(
+                PublishAttempt.queue_id == post_id
+            )
+        ).scalar_one()
+        attempt = PublishAttempt(
+            queue_id=post_id,
+            attempt_number=(previous_number or 0) + 1,
+            idempotency_key=stable_key,
+            state="started",
+        )
+        session.add(attempt)
+        session.flush()
+        attempt_id = attempt.id
+
     adapter = get_adapter(platform, settings, transport=transport)
     token_cipher = cipher or TokenCipher(settings.fernet_key)
 
@@ -266,7 +321,8 @@ async def process_claimed_post(
         # Phase C: short DB transaction to record publication outcome.
         with get_session() as session:
             db_post = session.get(PostQueue, post_id)
-            if db_post and db_post.status in {
+            attempt = session.get(PublishAttempt, attempt_id)
+            if db_post and attempt and db_post.status in {
                 QueueStatus.PUBLISHING,
                 QueueStatus.RECONCILIATION_REQUIRED,
             }:
@@ -283,6 +339,10 @@ async def process_claimed_post(
                     db_post.published_at = utcnow()
                     action = "post_published"
                 db_post.error_message = None
+                attempt.state = "simulated" if settings.dry_run else "published"
+                attempt.finished_at = utcnow()
+                attempt.platform_post_id = result.platform_post_id
+                attempt.published_url = result.published_url if not settings.dry_run else None
                 log_audit(
                     session,
                     AuditActor.WORKER,
@@ -314,6 +374,12 @@ async def process_claimed_post(
             if post.status != QueueStatus.PUBLISHING:
                 return post.status
             post.status = QueueStatus.RECONCILIATION_REQUIRED
+            attempt = session.get(PublishAttempt, attempt_id)
+            if attempt:
+                attempt.state = "ambiguous"
+                attempt.finished_at = utcnow()
+                attempt.error_type = type(exc).__name__
+                attempt.error_message = "Provider outcome could not be confirmed."
             post.error_message = (
                 "The platform may have accepted this post, but the worker could not "
                 "confirm the result. "
@@ -340,6 +406,27 @@ async def process_claimed_post(
                 return QueueStatus.FAILED
             if post.status != QueueStatus.PUBLISHING:
                 return post.status
+            attempt = session.get(PublishAttempt, attempt_id)
+            status_code = getattr(exc, "status_code", None)
+            if status_code == 408 or (status_code is not None and status_code >= 500):
+                post.status = QueueStatus.RECONCILIATION_REQUIRED
+                post.error_message = "Provider server response was ambiguous; reconcile before retrying."
+                if attempt:
+                    attempt.state = "ambiguous"
+                    attempt.finished_at = utcnow()
+                    attempt.error_type = type(exc).__name__
+                    attempt.error_message = "Provider returned an ambiguous server response."
+                log_audit(
+                    session, AuditActor.WORKER, "publish_outcome_requires_reconciliation",
+                    queue_id=post.id,
+                    details={"error_type": type(exc).__name__, "status_code": status_code},
+                )
+                return QueueStatus.RECONCILIATION_REQUIRED
+            if attempt:
+                attempt.state = "retryable"
+                attempt.finished_at = utcnow()
+                attempt.error_type = type(exc).__name__
+                attempt.error_message = "Provider rejected or connection failed before acceptance."
             post.retry_count += 1
             if post.retry_count <= settings.max_retries:
                 retry_after = getattr(exc, "retry_after_seconds", None)
@@ -379,6 +466,12 @@ async def process_claimed_post(
             if post and post.status == QueueStatus.PUBLISHING:
                 post.status = QueueStatus.FAILED
                 post.error_message = str(exc)
+                attempt = session.get(PublishAttempt, attempt_id)
+                if attempt:
+                    attempt.state = "permanent_failure"
+                    attempt.finished_at = utcnow()
+                    attempt.error_type = type(exc).__name__
+                    attempt.error_message = str(exc)[:1000]
                 if isinstance(exc, TokenRefreshError) and post.account is not None:
                     post.account.is_active = False
                     log_audit(
@@ -404,16 +497,27 @@ async def process_claimed_post(
         with get_session() as session:
             post = session.get(PostQueue, post_id)
             if post and post.status == QueueStatus.PUBLISHING:
-                post.status = QueueStatus.FAILED
-                post.error_message = f"Unexpected worker error ({type(exc).__name__})."
+                # An unexpected exception may occur after the provider accepted the
+                # request. Never convert that uncertainty into an automatic retry.
+                post.status = QueueStatus.RECONCILIATION_REQUIRED
+                post.error_message = (
+                    f"Unexpected worker error ({type(exc).__name__}); reconcile the provider "
+                    "before any retry."
+                )
+                attempt = session.get(PublishAttempt, attempt_id)
+                if attempt:
+                    attempt.state = "ambiguous"
+                    attempt.finished_at = utcnow()
+                    attempt.error_type = type(exc).__name__
+                    attempt.error_message = "Unexpected exception during provider submission."
                 log_audit(
                     session,
                     AuditActor.WORKER,
-                    "publish_failed",
+                    "publish_outcome_requires_reconciliation",
                     queue_id=post.id,
                     details={"error_type": type(exc).__name__},
                 )
-        return QueueStatus.FAILED
+        return QueueStatus.RECONCILIATION_REQUIRED
 
 
 async def run_tick(
