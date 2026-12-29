@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: ["main", "phase-8/mcp-tool-expansion"]
+    branches: ["main", "integration/production-readiness", "phase-*/*"]
   pull_request:
-    branches: ["main"]
+    branches: ["main", "integration/production-readiness"]
 
 jobs:
   test:
