@@ -93,7 +93,9 @@ class OAuthJWTVerifier:
             issuer_url=settings.oauth_issuer_url,
             jwks_url=settings.oauth_jwks_url,
             audience=settings.oauth_audience,
-            allowed_owner_sub=settings.allowed_owner_sub,
+            allowed_owner_sub=(
+                "" if settings.multi_tenant_enabled else settings.allowed_owner_sub
+            ),
             required_scope=settings.oauth_required_scope,
             cache_seconds=settings.oauth_jwks_cache_seconds,
         )
