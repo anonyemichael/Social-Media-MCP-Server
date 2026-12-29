@@ -594,15 +594,21 @@ async def run_tick(
 ) -> int:
     """Execute one polling cycle: recover stale locks, claim due posts, process each."""
     recover_stale_publishing(settings)
-    claimed = claim_due_posts()
-    for post_id in claimed:
-        await process_claimed_post(
-            post_id=post_id,
-            settings=settings,
-            storage=storage,
-            cipher=cipher,
-            transport=transport,
+    claimed = claim_due_posts(batch_size=settings.worker_concurrency)
+    if not claimed:
+        return 0
+    await asyncio.gather(
+        *(
+            process_claimed_post(
+                post_id=post_id,
+                settings=settings,
+                storage=storage,
+                cipher=cipher,
+                transport=transport,
+            )
+            for post_id in claimed
         )
+    )
     return len(claimed)
 
 
