@@ -92,10 +92,16 @@ class Base(DeclarativeBase):
 class SocialAccount(Base):
     __tablename__ = "social_accounts"
     __table_args__ = (
-        UniqueConstraint("platform", "platform_user_id", name="uq_social_account_platform_user"),
+        UniqueConstraint(
+            "owner_sub",
+            "platform",
+            "platform_user_id",
+            name="uq_social_account_owner_platform_user",
+        ),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_sub: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     platform: Mapped[Platform] = mapped_column(
         Enum(Platform, name="platform_enum", native_enum=False, length=32), nullable=False
     )
@@ -120,6 +126,7 @@ class StagedMedia(Base):
     __tablename__ = "staged_media"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    owner_sub: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
     r2_key: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
     public_url: Mapped[str] = mapped_column(Text, nullable=False)
     media_type: Mapped[MediaType] = mapped_column(
