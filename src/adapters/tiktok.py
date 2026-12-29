@@ -308,6 +308,9 @@ class TikTokAdapter(BaseSocialAdapter):
                     parsed_upload_url = urlparse(str(upload_url or ""))
                     if (
                         parsed_upload_url.scheme != "https"
+                        or parsed_upload_url.username is not None
+                        or parsed_upload_url.password is not None
+                        or parsed_upload_url.port is not None
                         or not (parsed_upload_url.hostname or "").endswith(".tiktokapis.com")
                     ):
                         raise PermanentPublishError(
