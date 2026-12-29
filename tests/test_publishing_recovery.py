@@ -3,8 +3,6 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-import pytest
-
 from src.db import Platform, PostQueue, PublishAttempt, QueueStatus, get_session, utcnow
 from src.worker import recover_stale_publishing
 from tests.test_worker import _insert_post

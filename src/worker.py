@@ -243,7 +243,10 @@ async def process_claimed_post(
     # correlates retries of the same immutable queue payload, but is not advertised
     # as provider-enforced idempotency (the supported APIs differ).
     with get_session() as session:
-        db_post = session.get(PostQueue, post_id)
+        claim_stmt = select(PostQueue).where(PostQueue.id == post_id)
+        if session.get_bind().dialect.name == "postgresql":
+            claim_stmt = claim_stmt.with_for_update()
+        db_post = session.execute(claim_stmt).scalar_one_or_none()
         if db_post is None or db_post.status != QueueStatus.PUBLISHING:
             return db_post.status if db_post is not None else QueueStatus.FAILED
         active = session.execute(
@@ -253,8 +256,8 @@ async def process_claimed_post(
             )
         ).scalars().first()
         if active is not None:
-            # A second invocation must not submit while a prior attempt is unresolved.
-            return QueueStatus.RECONCILIATION_REQUIRED
+            # A second invocation must not submit while a prior attempt is in flight.
+            return QueueStatus.PUBLISHING
         payload_fingerprint = hashlib.sha256(
             "\\0".join(
                 [str(db_post.account_id), db_post.platform, db_post.title or "",
