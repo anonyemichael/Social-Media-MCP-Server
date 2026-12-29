@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import uuid
 from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
@@ -208,7 +209,8 @@ def test_ambiguous_publish_requires_platform_check_before_retry(
         )
         session.add(post)
         session.flush()
-        queue_id = str(post.id)
+        queue_uuid = post.id
+        queue_id = str(queue_uuid)
 
     app = create_app()
     with TestClient(app) as client:
@@ -236,6 +238,6 @@ def test_ambiguous_publish_requires_platform_check_before_retry(
         assert "approved" in confirmed.text
 
     with get_session() as session:
-        saved = session.get(PostQueue, queue_id)
+        saved = session.get(PostQueue, uuid.UUID(queue_id))
         assert saved is not None
         assert saved.status == QueueStatus.APPROVED
