@@ -28,6 +28,7 @@ from src.db import (
     PublishAttempt,
     QueueStatus,
     SocialAccount,
+    StagedMedia,
     WorkerHeartbeat,
     ensure_utc,
     get_engine,
@@ -442,6 +443,7 @@ def create_app() -> FastAPI:
         status: str = Query(default="pending_review"),
         connected: str | None = Query(default=None),
         error: str | None = Query(default=None),
+        page: int = Query(default=1, ge=1, le=10000),
         admin: dict[str, Any] = Depends(require_admin),
     ) -> Response:
         current_settings = get_settings()
@@ -469,7 +471,25 @@ def create_app() -> FastAPI:
                         PostQueue.created_at.asc(),
                         PostQueue.id.asc(),
                     )
-                    .limit(100)
+                    .offset((page - 1) * 50)
+                    .limit(51)
+                )
+                .scalars()
+                .all()
+            )
+            has_next = len(posts) > 50
+            posts = posts[:50]
+            queue_counts = dict(
+                session.execute(
+                    select(PostQueue.status, func.count(PostQueue.id))
+                    .group_by(PostQueue.status)
+                ).all()
+            )
+            recent_media = (
+                session.execute(
+                    select(StagedMedia)
+                    .order_by(StagedMedia.created_at.desc(), StagedMedia.id.desc())
+                    .limit(6)
                 )
                 .scalars()
                 .all()
@@ -495,6 +515,23 @@ def create_app() -> FastAPI:
                 "platforms": [p.value for p in Platform],
                 "accounts": account_cards,
                 "posts": post_cards,
+                "queue_counts": {
+                    status.value: int(queue_counts.get(status, 0))
+                    for status in QueueStatus
+                },
+                "recent_media": [
+                    {
+                        "id": str(media.id),
+                        "mime_type": media.mime_type,
+                        "media_type": media.media_type.value,
+                        "url": media.public_url,
+                        "created_at": ensure_utc(media.created_at).isoformat(),
+                    }
+                    for media in recent_media
+                ],
+                "page": page,
+                "has_previous": page > 1,
+                "has_next": has_next,
                 "csrf_token": admin["csrf"],
                 "dry_run": current_settings.dry_run,
                 "connected_msg": connected,
