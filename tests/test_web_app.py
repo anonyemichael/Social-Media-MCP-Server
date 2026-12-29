@@ -91,6 +91,21 @@ def test_dashboard_login_csrf_and_approve_flow(
         assert "Ship day!" in dash.text
         csrf = _extract_csrf(dash.text)
 
+        # Logout is protected by the same session-bound CSRF token as other admin mutations.
+        bad_logout = client.post("/logout", data={"csrf_token": "bad-token"})
+        assert bad_logout.status_code == 403
+        assert client.get("/dashboard").status_code == 200
+
+        ok_logout = client.post("/logout", data={"csrf_token": csrf}, follow_redirects=False)
+        assert ok_logout.status_code == 303
+        assert ok_logout.headers["location"] == "/login"
+        assert client.get("/dashboard", follow_redirects=False).status_code == 303
+
+        # Sign in again to continue the dashboard approval flow.
+        client.post("/login", data={"admin_token": "test-admin-secret-token"})
+        dash = client.get("/dashboard?status=pending_review")
+        csrf = _extract_csrf(dash.text)
+
         # Missing/bad CSRF rejected
         bad_csrf = client.post(
             f"/dashboard/posts/{queue_id}/approve",
