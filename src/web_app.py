@@ -678,15 +678,23 @@ def create_app() -> FastAPI:
     @app.get("/connect/{platform}")
     async def connect_platform(
         platform: str,
+        owner_sub: str | None = Query(default=None),
         admin: dict[str, Any] = Depends(require_admin),
     ) -> RedirectResponse:
         del admin
         current_settings = get_settings()
-        if not current_settings.allowed_owner_sub:
-            raise HTTPException(
-                status_code=503,
-                detail="Dashboard account connections require ALLOWED_OWNER_SUB to be configured.",
-            )
+        tenant_owner_sub = (owner_sub or current_settings.allowed_owner_sub).strip()
+        if (
+            not tenant_owner_sub
+            or len(tenant_owner_sub) > 255
+            or any(ord(char) < 32 for char in tenant_owner_sub)
+        ):
+            raise HTTPException(status_code=400, detail="A valid tenant subject is required.")
+        if (
+            not current_settings.multi_tenant_enabled
+            and tenant_owner_sub != current_settings.allowed_owner_sub
+        ):
+            raise HTTPException(status_code=403, detail="Tenant selection is disabled.")
         try:
             plat = Platform(platform.lower())
         except ValueError as exc:
@@ -696,7 +704,12 @@ def create_app() -> FastAPI:
         verifier, challenge = generate_pkce_pair()
         oauth_state = secrets.token_urlsafe(32)
         state_cookie = sign_payload(
-            {"state": oauth_state, "platform": plat.value, "verifier": verifier},
+            {
+                "state": oauth_state,
+                "platform": plat.value,
+                "verifier": verifier,
+                "owner_sub": tenant_owner_sub,
+            },
             secret=current_settings.session_secret,
             ttl_seconds=600,
         )
@@ -757,6 +770,20 @@ def create_app() -> FastAPI:
             resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
             return resp
 
+        tenant_owner_sub = str(state_data.get("owner_sub", "")).strip()
+        if (
+            not tenant_owner_sub
+            or len(tenant_owner_sub) > 255
+            or any(ord(char) < 32 for char in tenant_owner_sub)
+            or (
+                not current_settings.multi_tenant_enabled
+                and tenant_owner_sub != current_settings.allowed_owner_sub
+            )
+        ):
+            resp = RedirectResponse(url="/dashboard?error=invalid_oauth_tenant", status_code=303)
+            resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
+            return resp
+
         adapter = get_adapter(plat, current_settings)
         redirect_uri = current_settings.oauth_callback_url(plat.value)
         try:
@@ -779,7 +806,7 @@ def create_app() -> FastAPI:
         with get_session() as session:
             existing = session.execute(
                 select(SocialAccount).where(
-                    SocialAccount.owner_sub == current_settings.allowed_owner_sub,
+                    SocialAccount.owner_sub == tenant_owner_sub,
                     SocialAccount.platform == plat,
                     SocialAccount.platform_user_id == auth_result.platform_user_id,
                 )
@@ -795,7 +822,7 @@ def create_app() -> FastAPI:
                     existing.extra_metadata = auth_result.extra_metadata
             else:
                 account = SocialAccount(
-                    owner_sub=current_settings.allowed_owner_sub,
+                    owner_sub=tenant_owner_sub,
                     platform=plat,
                     platform_user_id=auth_result.platform_user_id,
                     handle=auth_result.handle,
