@@ -111,7 +111,7 @@ class OAuthJWTVerifier:
             raise AuthError("OAUTH_JWKS_URL is not configured.")
 
         try:
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False, trust_env=False) as client:
                 resp = await client.get(self.jwks_url)
                 resp.raise_for_status()
                 jwks = resp.json()
@@ -154,8 +154,15 @@ class OAuthJWTVerifier:
         if not self.issuer_url or not self.audience or not self.jwks_url:
             raise AuthError("OAuth issuer, JWKS URL, and audience must all be configured.")
         parsed_jwks_url = urlparse(self.jwks_url)
-        if parsed_jwks_url.scheme != "https" or not parsed_jwks_url.hostname:
-            raise AuthError("JWKS URL must be an absolute HTTPS URL.")
+        if (
+            parsed_jwks_url.scheme != "https"
+            or not parsed_jwks_url.hostname
+            or parsed_jwks_url.username is not None
+            or parsed_jwks_url.password is not None
+            or parsed_jwks_url.query
+            or parsed_jwks_url.fragment
+        ):
+            raise AuthError("JWKS URL must be an absolute HTTPS URL without credentials.")
 
         jwks = await self._get_jwks()
         jwk_match = next(
