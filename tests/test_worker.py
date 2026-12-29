@@ -213,3 +213,24 @@ def test_hourly_rate_slots_include_in_flight_posts(
 
     assert _has_account_rate_capacity(first.id, account.id, max_posts_per_hour=1)
     assert not _has_account_rate_capacity(second.id, account.id, max_posts_per_hour=1)
+
+
+@pytest.mark.asyncio
+async def test_worker_reconciles_read_timeout_after_request_may_have_reached_platform(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    fake_storage: FakeStorage,
+    cipher: TokenCipher,
+) -> None:
+    live_settings = test_settings.model_copy(update={"dry_run": False, "max_retries": 2})
+    post = _insert_post(seeded_accounts[Platform.X], status=QueueStatus.APPROVED)
+    with respx.mock:
+        respx.post("https://api.x.com/2/tweets").mock(side_effect=httpx.ReadTimeout("read timeout"))
+        await run_tick(live_settings, fake_storage, cipher=cipher)
+
+    with get_session() as session:
+        saved = session.get(PostQueue, post.id)
+        assert saved is not None
+        assert saved.status == QueueStatus.RECONCILIATION_REQUIRED
+        assert saved.retry_count == 0
+        assert "may have accepted" in (saved.error_message or "")
