@@ -8,7 +8,13 @@ import src.analytics as analytics_module
 
 from src.analytics import _request, _result, collect_post_metrics
 from src.db import (
-    AnalyticsSnapshot, Platform, PostQueue, QueueStatus, SocialAccount, get_session, utcnow,
+    AnalyticsSnapshot,
+    Platform,
+    PostQueue,
+    QueueStatus,
+    SocialAccount,
+    get_session,
+    utcnow,
 )
 
 

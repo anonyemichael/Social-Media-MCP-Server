@@ -5,6 +5,7 @@ import uuid
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+import httpx
 from sqlalchemy import select
 
 from src.adapters import get_adapter
@@ -12,8 +13,14 @@ from src.adapters.base import AdapterError, ensure_fresh_token
 from src.analytics import AnalyticsError, collect_post_metrics
 from src.config import get_settings
 from src.db import (
-    AnalyticsSnapshot, Platform, PostQueue, QueueStatus, SocialAccount,
-    ensure_utc, get_session, utcnow,
+    AnalyticsSnapshot,
+    Platform,
+    PostQueue,
+    QueueStatus,
+    SocialAccount,
+    ensure_utc,
+    get_session,
+    utcnow,
 )
 from src.security import TokenCipher
 
@@ -97,7 +104,7 @@ def register_analytics_tools(mcp: Any) -> None:
                         settings,
                         extra_metadata=account.extra_metadata,
                     )
-                except (AnalyticsError, ValueError):
+                except (AnalyticsError, httpx.HTTPError, ValueError, TypeError, KeyError):
                     result = {
                         "status": "error", "metrics": {}, "available_metrics": [],
                         "reason": "The provider analytics response could not be processed.",
@@ -208,9 +215,12 @@ def register_analytics_tools(mcp: Any) -> None:
         totals: dict[str, float] = {}
         for item in latest.values():
             for name, value in item["latest_metrics"].items():
-                if isinstance(value, (int, float)) and not isinstance(value, bool):
-                    if name not in {"averageViewDuration", "averageViewPercentage"}:
-                        totals[name] = totals.get(name, 0) + value
+                if (
+                    isinstance(value, (int, float))
+                    and not isinstance(value, bool)
+                    and name not in {"averageViewDuration", "averageViewPercentage"}
+                ):
+                    totals[name] = totals.get(name, 0) + value
 
         return {
             "ok": True,
