@@ -45,16 +45,15 @@ def recover_stale_publishing(settings: Settings) -> int:
     cutoff = utcnow() - timedelta(minutes=settings.publishing_stale_minutes)
     recovered = 0
     with get_session() as session:
-        stale_posts = (
-            session.execute(
-                select(PostQueue).where(
-                    PostQueue.status == QueueStatus.PUBLISHING,
-                    PostQueue.updated_at <= cutoff,
-                )
-            )
-            .scalars()
-            .all()
+        stale_stmt = select(PostQueue).where(
+            PostQueue.status == QueueStatus.PUBLISHING,
+            PostQueue.updated_at <= cutoff,
         )
+        # Multiple worker replicas can run recovery simultaneously. Lock each
+        # stale row and skip rows another replica is already recovering.
+        if session.get_bind().dialect.name == "postgresql":
+            stale_stmt = stale_stmt.with_for_update(skip_locked=True)
+        stale_posts = session.execute(stale_stmt).scalars().all()
         for post in stale_posts:
             post.retry_count += 1
             if post.retry_count <= settings.max_retries:
