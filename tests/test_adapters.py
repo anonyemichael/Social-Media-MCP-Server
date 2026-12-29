@@ -816,3 +816,28 @@ def test_platform_scopes_do_not_claim_unimplemented_capabilities(
     # organization scope and the UI can select an authorized organization.
     assert "w_member_social" in linkedin.scopes
     assert "w_organization_social" not in linkedin.scopes
+
+
+def test_provider_compliance_errors_have_actionable_messages() -> None:
+    missing_scope = httpx.Response(
+        200,
+        json={"error": {"code": "scope_not_authorized", "message": "missing scope"}},
+    )
+    with pytest.raises(PermanentPublishError, match="required platform permission"):
+        raise_for_platform_response(missing_scope, "TikTok Direct Post")
+
+    unaudited = httpx.Response(
+        200,
+        json={
+            "error": {
+                "code": "unaudited_client_can_only_post_to_private_accounts",
+                "message": "audit pending",
+            }
+        },
+    )
+    with pytest.raises(PermanentPublishError, match="restricted.*private visibility"):
+        raise_for_platform_response(unaudited, "TikTok Direct Post")
+
+    denied = httpx.Response(403)
+    with pytest.raises(PermanentPublishError, match="API product.*approved scopes"):
+        raise_for_platform_response(denied, "LinkedIn create post")
