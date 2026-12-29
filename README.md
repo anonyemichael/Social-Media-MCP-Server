@@ -184,7 +184,8 @@ Review `.env.example` for the complete list of supported settings. Do not switch
 ## Documentation
 
 - [Architecture](docs/ARCHITECTURE.md)
-- [Deployment Guide](docs/DEPLOYMENT.md)\n- Publishing reliability: stale jobs with unknown outcomes require platform verification before retry; delivery is not exactly-once.
+- [Deployment Guide](docs/DEPLOYMENT.md)
+- Publishing reliability: stale jobs with unknown outcomes require platform verification before retry; delivery is not exactly-once.
 
 ## License
 
