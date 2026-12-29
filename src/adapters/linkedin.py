@@ -10,6 +10,7 @@ from src.adapters.base import (
     AccountAuthResult,
     BaseSocialAdapter,
     PermanentPublishError,
+    PublishOutcomeUnknown,
     PublishResult,
     RefreshedTokens,
     poll_until_ready,
@@ -271,7 +272,7 @@ class LinkedInAdapter(BaseSocialAdapter):
 
         post_urn = resp.headers.get("x-restli-id", "") or resp.headers.get("X-RestLi-Id", "")
         if not post_urn:
-            raise PermanentPublishError("LinkedIn create post response missing x-restli-id header.")
+            raise PublishOutcomeUnknown("LinkedIn may have created the post but returned no post ID.")
         return PublishResult(
             platform_post_id=post_urn,
             published_url=f"https://www.linkedin.com/feed/update/{post_urn}",
