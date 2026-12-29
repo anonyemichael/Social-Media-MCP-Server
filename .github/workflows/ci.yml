@@ -33,4 +33,4 @@ jobs:
         run: pytest -v
 
       - name: Verify Alembic PostgreSQL offline DDL
-        run: alembic -x url=postgresql+psycopg://user:pass@localhost:5432/social_mcp upgrade heads --sql > /dev/null
+        run: alembic -x url=postgresql+psycopg://user:pass@localhost:5432/social_mcp upgrade head --sql > /dev/null
