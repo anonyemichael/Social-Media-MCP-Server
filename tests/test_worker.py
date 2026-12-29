@@ -62,9 +62,11 @@ async def test_worker_dry_run_publishes_only_due_approved_posts(
         db_due = session.get(PostQueue, due.id)
         db_pending = session.get(PostQueue, pending.id)
         db_future = session.get(PostQueue, future.id)
-        assert db_due is not None and db_due.status == QueueStatus.PUBLISHED
+        assert db_due is not None and db_due.status == QueueStatus.SIMULATED
         assert db_due.platform_post_id is not None
         assert db_due.platform_post_id.startswith("dryrun_x_")
+        assert db_due.published_url is None
+        assert db_due.published_at is None
         assert db_pending is not None and db_pending.status == QueueStatus.PENDING_REVIEW
         assert db_future is not None and db_future.status == QueueStatus.APPROVED
 
