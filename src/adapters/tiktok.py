@@ -341,7 +341,7 @@ class TikTokAdapter(BaseSocialAdapter):
             handle = account.handle.lstrip("@")
             return PublishResult(
                 platform_post_id=resolved_id,
-                published_url=f"https://www.tiktok.com/@{handle}/video/{resolved_id}",
+                published_url=f"https://www.tiktok.com/@{handle}/{'photo' if media.media_type == MediaType.IMAGE else 'video'}/{resolved_id}",
                 raw_response=final_payload,
             )
         finally:
