@@ -1,46 +1,32 @@
 # Phase 6 — Scheduling & Queue Management
 
-**Branch:** `phase-6/scheduling-queue`  
-**Base:** `main`  
-**Status:** Not implemented — audit/reconnaissance only  
-**PR:** Not opened  
-**Merge:** Not performed
+**Branch:** `phase-6/scheduling-queue`
+**Base:** `integration/production-readiness`
+**Status:** Implementation committed; verification in progress.
+**PR:** Not opened yet. **Merge:** Not performed.
 
-## Repository baseline inspected
+## Implemented
 
-The branch was created from the latest inspected `main` commit (`5e18b72`).
-
-Relevant existing implementation:
-- `src/db.py` — queue models, statuses, UTC helpers and database session handling.
-- `src/worker.py` — scheduled publishing worker and retry/recovery behavior.
-- `src/mcp_server.py` — MCP queue, review, edit and approval tools.
-- `src/web_app.py` — dashboard queue operations and scheduling endpoints.
-- `alembic/versions/0001_initial_schema.py` — initial queue schema.
-- `tests/test_worker.py` — existing worker tests.
-
-## Phase 6 scope still to complete
-
-- Audit scheduled publishing and worker queue behavior end to end.
-- Normalize timezone-aware inputs and persist scheduling timestamps in UTC.
-- Support reliable scheduling across timezones and daylight-saving transitions.
-- Add safe rescheduling and cancellation.
-- Add queue prioritization and bounded concurrency.
-- Prevent duplicate scheduling and concurrent duplicate claims.
-- Recover missed schedules after worker downtime.
-- Improve retry/backoff and queue status visibility.
-- Enforce approval requirements at the point of publication.
-- Add tests for timezone boundaries, DST, worker downtime, retries and concurrent scheduling.
-- Update API/MCP documentation.
+- Normalized ISO-8601 schedule inputs with offsets to UTC; legacy naive values retain explicit UTC interpretation.
+- Added queue priority (0-100) with deterministic claim ordering: priority descending, then scheduled UTC time, creation time, and UUID.
+- Added request fingerprinting to make identical queue-creation retries idempotent.
+- Added cancellation for pending-review and approved posts through MCP and the dashboard.
+- Made cancellation atomic with worker claiming through PostgreSQL row locks; publishing and ambiguous posts cannot be cancelled.
+- Hardened dashboard rescheduling: malformed and past timestamps return HTTP 400 rather than producing a server error; the dashboard field is explicitly labelled UTC.
+- Added a migration for priority, request fingerprint, and the scheduling index.
+- Added regression tests for duplicate queue requests, timezone-offset normalization, priority validation/order, MCP cancellation, dashboard CSRF cancellation, in-flight cancellation protection, and past-time rescheduling.
 
 ## Verification
 
-No implementation changes or test runs have been completed for this phase. Do not treat this branch as production-ready or merge it until the full scope is implemented and the test suite passes.
+CI has not yet run on this implementation commit. The phase is not complete until Ruff, the full pytest suite, and Alembic migration verification pass on the branch and then on the combined integration branch.
 
-## Constraints
+## Migration note
 
-- Keep all Phase 6 work on this dedicated branch.
-- Preserve existing functionality.
-- Do not implement other phases.
-- Do not add paid services.
-- Open one PR against the integration branch if available, otherwise `main`.
-- Do not merge the PR.
+This phase's migration is intentionally based on the initial schema while the independent phase migrations are being integrated. The final integration step must add a proper Alembic merge revision so deployment has one unambiguous head.
+
+## Remaining review
+
+- Verify priority ordering against the Phase 13 concurrent claim implementation.
+- Verify dashboard and MCP behavior after the complete integration merge.
+- Confirm all provider scheduling edge cases remain covered by the full suite.
+
