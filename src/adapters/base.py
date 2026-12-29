@@ -99,7 +99,7 @@ async def poll_until_ready(
     deadline = asyncio.get_running_loop().time() + timeout_seconds
     delay = initial_delay
     while True:
-        state, payload = await check_fn()
+        state, _ = await check_fn()
         if state in ready_states:
             return payload
         if state in failed_states:
