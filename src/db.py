@@ -269,3 +269,30 @@ def get_session() -> Generator[Session, None, None]:
         raise
     finally:
         session.close()
+
+
+class AnalyticsSnapshot(Base):
+    """Immutable point-in-time measurements returned by a platform API."""
+
+    __tablename__ = "analytics_snapshots"
+    __table_args__ = (
+        Index("ix_analytics_snapshots_account_captured", "account_id", "captured_at"),
+        Index("ix_analytics_snapshots_post_captured", "post_queue_id", "captured_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    post_queue_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("post_queue.id", ondelete="CASCADE"), nullable=False
+    )
+    account_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("social_accounts.id", ondelete="CASCADE"), nullable=False
+    )
+    platform: Mapped[str] = mapped_column(String(32), nullable=False)
+    captured_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, index=True
+    )
+    status: Mapped[str] = mapped_column(String(16), nullable=False)
+    metrics: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    available_metrics: Mapped[list[str]] = mapped_column(JSONType, nullable=False, default=list)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source: Mapped[str] = mapped_column(String(64), nullable=False, default="official_platform_api")

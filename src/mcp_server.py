@@ -429,3 +429,9 @@ def approve_or_reject_post(
             "status": post.status.value,
             "scheduled_for_utc": sched.isoformat() if sched else None,
         }
+
+
+# Register analytics tools separately to keep provider code out of the queue workflow.
+from src.analytics_tools import register_analytics_tools
+
+register_analytics_tools(mcp)

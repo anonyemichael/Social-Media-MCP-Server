@@ -28,6 +28,7 @@ class InstagramAdapter(BaseSocialAdapter):
         "instagram_content_publish",
         "pages_show_list",
         "pages_read_engagement",
+        "instagram_manage_insights",
     )
 
     def _auth_params(self, access_token: str) -> dict[str, str]:

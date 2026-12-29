@@ -97,3 +97,15 @@ The deployment files describe the current container-based setup; they do not gua
 - The worker claims one job per replica at a time so jobs are not left waiting in a publishing lease behind a long upload. Per-account hourly capacity counts published posts, in-flight reservations, and unresolved ambiguous outcomes, serialized by the account row lock.
 - Token refresh is serialized with a PostgreSQL account-row lock so rotating refresh tokens are not raced by worker replicas. Ambiguous refresh outcomes require account reconnection rather than blind repeated refresh calls.
 - This is **not exactly-once delivery**. Providers do not expose a common idempotency contract across all five adapters. Ambiguous outcomes are held for reconciliation rather than claiming a guarantee the platform APIs cannot provide.
+
+
+## Analytics and reporting
+
+Analytics are collected on demand by the MCP analytics tools and stored in append-only
+`analytics_snapshots` rows. Provider requests run against fixed official HTTPS endpoints,
+use bounded retry behavior, and never follow redirects. Each snapshot records capture time,
+status, exact numeric metrics returned by the provider, available metric names, and a
+sanitized reason when unavailable. Reports filter by account, platform, post, and UTC
+capture-date range and use each post's latest snapshot for totals so historical snapshots
+are not double-counted. See [Analytics and Reporting](ANALYTICS.md) for provider coverage,
+permissions, and limitations.
