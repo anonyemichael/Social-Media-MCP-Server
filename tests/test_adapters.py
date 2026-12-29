@@ -732,7 +732,7 @@ async def test_tiktok_rejects_untrusted_binary_upload_location(
             await adapter.publish("tok", account, post, sample_video, fake_storage)
 
 
-def test_tiktok_direct_post_respects_creator_interaction_restrictions(
+async def test_tiktok_direct_post_respects_creator_interaction_restrictions(
     test_settings: Settings,
     seeded_accounts: dict[Platform, SocialAccount],
     sample_video: StagedMedia,
