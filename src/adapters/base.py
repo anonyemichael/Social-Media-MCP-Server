@@ -35,6 +35,10 @@ class TransientPublishError(AdapterError):
         self.retry_after_seconds = retry_after_seconds
 
 
+class PublishOutcomeUnknown(AdapterError):
+    """The platform may have accepted a publish request but its result was not confirmed."""
+
+
 class TokenRefreshError(AdapterError):
     """Raised when an access token cannot be refreshed and user re-auth is required."""
 
@@ -63,11 +67,18 @@ class PublishResult:
     raw_response: dict[str, Any] = field(default_factory=dict)
 
 
-def raise_for_platform_response(resp: httpx.Response, context: str) -> None:
+def raise_for_platform_response(
+    resp: httpx.Response,
+    context: str,
+    *,
+    ambiguous_on_server_error: bool = False,
+) -> None:
     """Classify HTTP responses into TransientPublishError vs PermanentPublishError."""
     if resp.status_code < 400:
         return
     message = f"{context} failed (HTTP {resp.status_code})."
+    if ambiguous_on_server_error and (resp.status_code == 408 or resp.status_code >= 500):
+        raise PublishOutcomeUnknown(f"{context} returned HTTP {resp.status_code}; outcome is unknown.")
     if resp.status_code in {408, 425, 429} or resp.status_code >= 500:
         retry_after: int | None = None
         header = resp.headers.get("Retry-After")
