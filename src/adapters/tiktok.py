@@ -93,10 +93,7 @@ class TikTokAdapter(BaseSocialAdapter):
                     "refresh_token": refresh_token,
                 },
             )
-            if resp.status_code >= 400:
-                raise TokenRefreshError(
-                    f"TikTok token refresh failed (HTTP {resp.status_code})."
-                )
+            raise_for_platform_response(resp, "TikTok token refresh")
             data = resp.json()
         expires_at = utcnow() + timedelta(seconds=int(data.get("expires_in", 86400)))
         return RefreshedTokens(
@@ -181,7 +178,7 @@ class TikTokAdapter(BaseSocialAdapter):
                         },
                         content=video_bytes,
                     )
-                    raise_for_platform_response(put_resp, "TikTok video binary upload")
+                    raise_for_platform_response(put_resp, "TikTok video binary upload", ambiguous_on_server_error=True)
 
                 async def check_status() -> tuple[str, dict[str, object]]:
                     st_resp = await client.post(
