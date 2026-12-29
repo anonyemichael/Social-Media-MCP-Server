@@ -114,8 +114,8 @@ def raise_for_platform_response(
                             )
                         if code == "unaudited_client_can_only_post_to_private_accounts":
                             raise PermanentPublishError(
-                                "TikTok currently restricts this app's Direct Posts to private "
-                                "visibility until its Content Posting API audit is passed."
+                                "TikTok currently restricts this app's Direct Posts to a restricted "
+                                "private visibility until its Content Posting API audit is passed."
                             )
                         if code == "privacy_level_option_mismatch":
                             raise PermanentPublishError(
