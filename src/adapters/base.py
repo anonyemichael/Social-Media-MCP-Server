@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -28,6 +30,10 @@ class PermanentPublishError(AdapterError):
 
 class TransientPublishError(AdapterError):
     """Retryable error (429 rate limits, 5xx upstream errors, timeouts)."""
+
+    def __init__(self, message: str, retry_after_seconds: int | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
 
 
 class TokenRefreshError(AdapterError):
@@ -64,7 +70,20 @@ def raise_for_platform_response(resp: httpx.Response, context: str) -> None:
         return
     message = f"{context} failed (HTTP {resp.status_code})."
     if resp.status_code == 429 or resp.status_code >= 500:
-        raise TransientPublishError(message)
+        retry_after: int | None = None
+        header = resp.headers.get("Retry-After")
+        if header:
+            try:
+                retry_after = max(0, int(header))
+            except ValueError:
+                try:
+                    retry_at = parsedate_to_datetime(header)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=timezone.utc)
+                    retry_after = max(0, int((retry_at - datetime.now(timezone.utc)).total_seconds()))
+                except (TypeError, ValueError, OverflowError):
+                    retry_after = None
+        raise TransientPublishError(message, retry_after_seconds=retry_after)
     raise PermanentPublishError(message)
 
 
