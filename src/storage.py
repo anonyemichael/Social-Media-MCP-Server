@@ -25,7 +25,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.config import Settings
-from src.db import MediaType, StagedMedia
+from src.db import MediaType, PostQueue, StagedMedia
 from src.security import SSRFBlockedError, validate_external_url
 from src.media_security import PinnedDNSAsyncTransport
 
@@ -422,3 +422,26 @@ async def stage_media_from_url(
     finally:
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
+
+
+
+def cleanup_orphaned_media(
+    session: Session,
+    storage: StorageBackend,
+    older_than: datetime,
+) -> int:
+    """Delete old staged objects only when no queued post references their media row.
+
+    Call from an explicit maintenance task with a conservative retention cutoff.
+    """
+    referenced = select(PostQueue.id).where(PostQueue.media_id == StagedMedia.id).exists()
+    candidates = session.execute(
+        select(StagedMedia).where(StagedMedia.created_at < older_than, ~referenced)
+    ).scalars().all()
+    deleted = 0
+    for media in candidates:
+        storage.delete_object(media.r2_key)
+        session.delete(media)
+        deleted += 1
+    session.flush()
+    return deleted
