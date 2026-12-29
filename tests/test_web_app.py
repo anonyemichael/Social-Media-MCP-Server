@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import parse_qs, urlparse
 from datetime import UTC, datetime, timedelta
 
 from fastapi.testclient import TestClient
@@ -10,6 +11,7 @@ from fastapi.testclient import TestClient
 from src.db import Platform, SocialAccount
 from src.mcp_server import queue_post_for_review
 from src.web_app import create_app
+from src.security import verify_signed_payload
 
 
 def _extract_csrf(html: str) -> str:
@@ -149,3 +151,39 @@ def test_dashboard_login_csrf_and_approve_flow(
         assert audit_resp.status_code == 200
         assert "web_admin" in audit_resp.text
         assert "post_approved" in audit_resp.text
+
+
+
+def test_social_oauth_pkce_verifier_is_not_exposed_in_state(
+    test_settings: object, monkeypatch: object
+) -> None:
+    import src.web_app as web_app
+
+    class FakeAdapter:
+        def build_auth_url(self, state: str, code_challenge: str, redirect_uri: str) -> str:
+            return (
+                "https://provider.example/authorize?"
+                f"state={state}&code_challenge={code_challenge}"
+            )
+
+    monkeypatch.setattr(web_app, "get_adapter", lambda *_args, **_kwargs: FakeAdapter())
+    app = create_app()
+    with TestClient(app) as client:
+        login_page = client.get("/login")
+        login_csrf = _extract_login_csrf(login_page.text)
+        client.post(
+            "/login",
+            data={"admin_token": "test-admin-secret-token", "csrf_token": login_csrf},
+        )
+
+        response = client.get("/connect/x", follow_redirects=False)
+        assert response.status_code == 302
+        provider_state = parse_qs(urlparse(response.headers["location"]).query)["state"][0]
+        signed_cookie = client.cookies.get("social_mcp_oauth_state")
+        assert signed_cookie
+        assert provider_state != signed_cookie
+        state_data = verify_signed_payload(signed_cookie, test_settings.session_secret)  # type: ignore[attr-defined]
+        assert state_data is not None
+        assert state_data["state"] == provider_state
+        assert isinstance(state_data["verifier"], str)
+        assert len(state_data["verifier"]) >= 43
