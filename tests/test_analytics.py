@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from src.analytics import _result
+from src.analytics import _request, _result, collect_post_metrics
 from src.db import AnalyticsSnapshot, Platform, PostQueue, QueueStatus, SocialAccount, get_session, utcnow
 
 
@@ -79,3 +79,54 @@ def test_report_returns_historical_snapshots(seeded_accounts):
     assert len(report["posts"]) == 1
     assert report["posts"][0]["latest_metrics"]["likes"] == 5
     assert report["totals"]["likes"] == 5
+
+
+async def test_tiktok_video_lookup_paginates_until_post_is_found(test_settings):
+    import httpx
+
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.params.get("cursor"))
+        if len(seen) == 1:
+            return httpx.Response(200, json={"error": {"code": "ok"}, "data": {
+                "videos": [{"id": "another-video", "view_count": 1}],
+                "has_more": True, "cursor": 123,
+            }})
+        return httpx.Response(200, json={"error": {"code": "ok"}, "data": {
+            "videos": [{"id": "target-video", "view_count": 99, "like_count": 8,
+                        "comment_count": 3, "share_count": 2}],
+            "has_more": False, "cursor": 456,
+        }})
+
+    result = await collect_post_metrics(
+        Platform.TIKTOK, "test-token", "target-video", None, test_settings,
+        transport=httpx.MockTransport(handler),
+    )
+    assert result["status"] == "available"
+    assert result["metrics"] == {"views": 99, "likes": 8, "comments": 3, "shares": 2}
+    assert seen == [None, "123"]
+
+
+async def test_provider_request_retries_rate_limit(monkeypatch):
+    import httpx
+    import src.analytics as analytics_module
+
+    calls = 0
+
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr(analytics_module.asyncio, "sleep", no_sleep)
+
+    def handler(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(429, headers={"Retry-After": "0"})
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        response = await _request(client, "GET", "https://provider.example/metrics")
+    assert response.status_code == 200
+    assert calls == 2

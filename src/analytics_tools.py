@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from src.adapters import get_adapter
 from src.adapters.base import AdapterError, ensure_fresh_token
-from src.analytics import collect_post_metrics
+from src.analytics import AnalyticsError, collect_post_metrics
 from src.config import get_settings
 from src.db import (
     AnalyticsSnapshot, Platform, PostQueue, QueueStatus, SocialAccount,
@@ -86,14 +86,21 @@ def register_analytics_tools(mcp: Any) -> None:
 
             created: list[dict[str, Any]] = []
             for post in posts:
-                result = await collect_post_metrics(
-                    account.platform,
-                    token,
-                    str(post.platform_post_id),
-                    ensure_utc(post.published_at),
-                    settings,
-                    extra_metadata=account.extra_metadata,
-                )
+                try:
+                    result = await collect_post_metrics(
+                        account.platform,
+                        token,
+                        str(post.platform_post_id),
+                        ensure_utc(post.published_at),
+                        settings,
+                        extra_metadata=account.extra_metadata,
+                    )
+                except (AnalyticsError, ValueError):
+                    result = {
+                        "status": "error", "metrics": {}, "available_metrics": [],
+                        "reason": "The provider analytics response could not be processed.",
+                        "source": "official_platform_api",
+                    }
                 snapshot = AnalyticsSnapshot(
                     post_queue_id=post.id,
                     account_id=account.id,
@@ -157,9 +164,11 @@ def register_analytics_tools(mcp: Any) -> None:
         bounded_limit = max(1, min(int(limit), 200))
         with get_session() as session:
             rows = session.execute(
-                stmt.order_by(AnalyticsSnapshot.captured_at.desc()).limit(bounded_limit)
+                stmt.order_by(AnalyticsSnapshot.captured_at.desc()).limit(bounded_limit + 1)
             ).all()
 
+        truncated = len(rows) > bounded_limit
+        rows = rows[:bounded_limit]
         latest: dict[str, dict[str, Any]] = {}
         snapshots: list[dict[str, Any]] = []
         for snapshot, post, account in rows:
@@ -213,5 +222,5 @@ def register_analytics_tools(mcp: Any) -> None:
             "totals": totals,
             "posts": list(latest.values()),
             "snapshots": snapshots,
-            "truncated": len(snapshots) == bounded_limit,
+            "truncated": truncated,
         }

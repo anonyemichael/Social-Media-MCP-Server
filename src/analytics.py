@@ -7,6 +7,8 @@ snapshot so history is retained.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 from datetime import UTC, date, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
@@ -96,7 +98,7 @@ async def collect_post_metrics(
             params = {
                 "ids": "channel==MINE",
                 "startDate": start,
-                "endDate": date.today().isoformat(),
+                "endDate": datetime.now(UTC).date().isoformat(),
                 "metrics": "views,likes,comments,shares,estimatedMinutesWatched,averageViewDuration,averageViewPercentage",
                 "filters": f"video=={post_id}",
             }
@@ -122,7 +124,14 @@ async def collect_post_metrics(
             metrics = "views,reach,likes,comments,shares,saved,total_interactions"
             response = await _request(
                 client, "GET", f"https://graph.facebook.com/{settings.meta_graph_api_version}/{post_id}/insights",
-                params={"metric": metrics, "access_token": access_token},
+                params={
+                    "metric": metrics,
+                    "access_token": access_token,
+                    "appsecret_proof": hmac.new(
+                        settings.meta_app_secret.encode("utf-8"),
+                        access_token.encode("utf-8"), hashlib.sha256,
+                    ).hexdigest(),
+                },
             )
             if response.status_code in {401, 403, 404}:
                 return _result(platform, {}, status="unavailable",
@@ -171,7 +180,10 @@ async def collect_post_metrics(
                 next_cursor = data.get("cursor")
                 if next_cursor is None or next_cursor == cursor:
                     break
-                cursor = int(next_cursor)
+                try:
+                    cursor = int(next_cursor)
+                except (TypeError, ValueError):
+                    break
             if not found:
                 return _result(platform, {}, status="unavailable",
                                reason="TikTok video was not present in the accessible video list.")

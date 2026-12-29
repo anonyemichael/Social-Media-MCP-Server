@@ -9,6 +9,7 @@ from typing import Any, Literal
 from mcp.server.mcpserver import MCPServer
 from sqlalchemy import select
 
+from src.analytics_tools import register_analytics_tools
 from src.config import get_settings
 from src.db import (
     AuditActor,
@@ -432,6 +433,4 @@ def approve_or_reject_post(
 
 
 # Register analytics tools separately to keep provider code out of the queue workflow.
-from src.analytics_tools import register_analytics_tools
-
 register_analytics_tools(mcp)
