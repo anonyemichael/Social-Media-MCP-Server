@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from src.adapters.base import (
     AccountAuthResult,
@@ -12,6 +12,7 @@ from src.adapters.base import (
     PermanentPublishError,
     PublishResult,
     RefreshedTokens,
+    TransientPublishError,
     poll_until_ready,
     raise_for_platform_response,
 )
@@ -22,12 +23,13 @@ AUTH_URL = "https://www.tiktok.com/v2/auth/authorize/"
 TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/"
 USER_INFO_URL = "https://open.tiktokapis.com/v2/user/info/"
 VIDEO_INIT_URL = "https://open.tiktokapis.com/v2/post/publish/video/init/"
+CREATOR_INFO_URL = "https://open.tiktokapis.com/v2/post/publish/creator_info/query/"
 PUBLISH_STATUS_URL = "https://open.tiktokapis.com/v2/post/publish/status/fetch/"
 
 
 class TikTokAdapter(BaseSocialAdapter):
     platform = Platform.TIKTOK
-    scopes = ("user.info.basic", "video.publish", "video.upload")
+    scopes = ("user.info.basic", "video.publish")
 
     def build_auth_url(self, state: str, code_challenge: str, redirect_uri: str) -> str:
         params = {
@@ -100,6 +102,77 @@ class TikTokAdapter(BaseSocialAdapter):
             refresh_token=data.get("refresh_token"),
             expires_at=expires_at,
         )
+
+    def _verified_media_url(self, storage: StorageBackend, media: StagedMedia) -> str:
+        url = storage.get_public_or_signed_url(media.r2_key)
+        parsed = urlparse(url)
+        verified_domain = self.settings.tiktok_verified_domain.strip().lower().rstrip(".")
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if (
+            parsed.scheme != "https"
+            or not host
+            or parsed.username is not None
+            or parsed.password is not None
+            or not verified_domain
+            or not (host == verified_domain or host.endswith(f".{verified_domain}"))
+        ):
+            raise PermanentPublishError(
+                "TikTok PULL_FROM_URL requires an HTTPS media URL on the app's verified domain. "
+                "Use FILE_UPLOAD or configure TIKTOK_VERIFIED_DOMAIN."
+            )
+        return url
+
+    async def _creator_info(self, client: object, headers: dict[str, str]) -> dict[str, object]:
+        response = await client.post(CREATOR_INFO_URL, headers=headers, json={})
+        raise_for_platform_response(response, "TikTok creator info")
+        data = response.json().get("data", {})
+        if not isinstance(data, dict):
+            raise PermanentPublishError("TikTok creator info returned an invalid response.")
+        privacy_options = data.get("privacy_level_options")
+        if not isinstance(privacy_options, list) or not privacy_options:
+            raise PermanentPublishError(
+                "TikTok did not return any available privacy levels for this creator."
+            )
+        if self.settings.tiktok_privacy_level not in privacy_options:
+            raise PermanentPublishError(
+                "Configured TikTok privacy level is not available for this creator. "
+                "Update TIKTOK_PRIVACY_LEVEL to one of the creator's allowed options."
+            )
+        return data
+
+    async def _upload_video_chunks(
+        self,
+        client: object,
+        upload_url: str,
+        video_bytes: bytes,
+        mime_type: str,
+    ) -> None:
+        size = len(video_bytes)
+        if size <= 0:
+            raise PermanentPublishError("TikTok cannot upload an empty video.")
+        chunk_size = size if size <= 64 * 1024 * 1024 else 10 * 1024 * 1024
+        for offset in range(0, size, chunk_size):
+            chunk = video_bytes[offset : offset + chunk_size]
+            end = offset + len(chunk) - 1
+            response = await client.put(
+                upload_url,
+                headers={
+                    "Content-Type": mime_type,
+                    "Content-Length": str(len(chunk)),
+                    "Content-Range": f"bytes {offset}-{end}/{size}",
+                },
+                content=chunk,
+            )
+            raise_for_platform_response(
+                response,
+                "TikTok video binary upload",
+                ambiguous_on_server_error=True,
+            )
+            expected_status = 201 if end == size - 1 else 206
+            if response.status_code != expected_status:
+                raise TransientPublishError(
+                    "TikTok acknowledged an unexpected video chunk status; upload progress is uncertain."
+                )
 
     async def publish(
         self,
