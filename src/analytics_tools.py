@@ -23,6 +23,7 @@ from src.db import (
     utcnow,
 )
 from src.security import TokenCipher
+from src.tenant import current_owner_sub
 
 
 def _uuid(value: str, label: str) -> uuid.UUID:
@@ -62,10 +63,19 @@ def register_analytics_tools(mcp: Any) -> None:
         except (ValueError, TypeError) as exc:
             return {"ok": False, "error": str(exc)}
 
+        try:
+            owner_sub = current_owner_sub()
+        except PermissionError as exc:
+            return {"ok": False, "error": str(exc)}
         settings = get_settings()
         cipher = TokenCipher(settings.fernet_key)
         with get_session() as session:
-            account = session.get(SocialAccount, account_uuid)
+            account = session.execute(
+                select(SocialAccount).where(
+                    SocialAccount.id == account_uuid,
+                    SocialAccount.owner_sub == owner_sub,
+                )
+            ).scalar_one_or_none()
             if not account or not account.is_active:
                 return {"ok": False, "error": "Active social account not found."}
             stmt = (
@@ -160,6 +170,7 @@ def register_analytics_tools(mcp: Any) -> None:
     ) -> dict[str, Any]:
         """Report analytics by account, platform, post and UTC snapshot date range."""
         try:
+            owner_sub = current_owner_sub()
             account_uuid = _uuid(account_id, "account_id") if account_id else None
             post_uuid = _uuid(queue_id, "queue_id") if queue_id else None
             start = _date_bound(start_date)
@@ -167,13 +178,14 @@ def register_analytics_tools(mcp: Any) -> None:
             selected_platform = Platform(platform.lower()) if platform else None
             if start and end and start >= end:
                 raise ValueError("start_date must be on or before end_date.")
-        except ValueError as exc:
+        except (ValueError, PermissionError) as exc:
             return {"ok": False, "error": str(exc)}
 
         stmt = (
             select(AnalyticsSnapshot, PostQueue, SocialAccount)
             .join(PostQueue, AnalyticsSnapshot.post_queue_id == PostQueue.id)
             .join(SocialAccount, AnalyticsSnapshot.account_id == SocialAccount.id)
+            .where(SocialAccount.owner_sub == owner_sub)
         )
         if account_uuid:
             stmt = stmt.where(AnalyticsSnapshot.account_id == account_uuid)
