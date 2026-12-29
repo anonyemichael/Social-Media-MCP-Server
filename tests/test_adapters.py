@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 
 import httpx
@@ -77,6 +78,18 @@ async def test_tiktok_file_upload_and_poll(
     adapter = TikTokAdapter(test_settings)
 
     with respx.mock:
+        respx.post("https://open.tiktokapis.com/v2/post/publish/creator_info/query/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "privacy_level_options": ["SELF_ONLY", "PUBLIC_TO_EVERYONE"],
+                        "max_video_post_duration_sec": 300,
+                    },
+                    "error": {"code": "ok", "message": ""},
+                },
+            )
+        )
         respx.post("https://open.tiktokapis.com/v2/post/publish/video/init/").mock(
             return_value=httpx.Response(
                 200,
@@ -238,3 +251,141 @@ def test_platform_retry_after_and_timeout_classification() -> None:
             "X create tweet",
             ambiguous_on_server_error=True,
         )
+
+
+def test_provider_json_errors_are_classified_without_leaking_messages() -> None:
+    response = httpx.Response(
+        200,
+        json={"error": {"code": "rate_limit_exceeded", "message": "private provider detail"}},
+    )
+    with pytest.raises(TransientPublishError) as transient:
+        raise_for_platform_response(response, "TikTok creator info")
+    assert "private provider detail" not in str(transient.value)
+
+    response = httpx.Response(
+        200,
+        json={"error": {"code": "scope_not_authorized", "message": "private provider detail"}},
+    )
+    with pytest.raises(PermanentPublishError) as permanent:
+        raise_for_platform_response(response, "TikTok creator info")
+    assert "private provider detail" not in str(permanent.value)
+
+
+@pytest.mark.asyncio
+async def test_tiktok_photo_direct_post_uses_verified_domain_and_creator_options(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    sample_image: StagedMedia,
+    fake_storage: FakeStorage,
+) -> None:
+    settings = test_settings.model_copy(
+        update={
+            "tiktok_upload_mode": "PULL_FROM_URL",
+            "tiktok_verified_domain": "cdn.example.com",
+            "tiktok_privacy_level": "SELF_ONLY",
+        }
+    )
+    sample_image.mime_type = "image/jpeg"
+    account = seeded_accounts[Platform.TIKTOK]
+    post = _make_post(account, sample_image, caption="Photo from the campaign")
+    adapter = TikTokAdapter(settings)
+    init_payload: dict[str, object] = {}
+
+    def capture_init(request: httpx.Request) -> httpx.Response:
+        init_payload.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"data": {"publish_id": "photo_pub_1"}, "error": {"code": "ok"}},
+        )
+
+    with respx.mock:
+        respx.post("https://open.tiktokapis.com/v2/post/publish/creator_info/query/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": {"privacy_level_options": ["SELF_ONLY"]}, "error": {"code": "ok"}},
+            )
+        )
+        respx.post("https://open.tiktokapis.com/v2/post/publish/content/init/").mock(
+            side_effect=capture_init
+        )
+        respx.post("https://open.tiktokapis.com/v2/post/publish/status/fetch/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "status": "PUBLISH_COMPLETE",
+                        "publicaly_available_post_id": ["photo_123"],
+                    }
+                },
+            )
+        )
+        result = await adapter.publish("tok", account, post, sample_image, fake_storage)
+
+    assert result.platform_post_id == "photo_123"
+    assert result.published_url == (
+        f"https://www.tiktok.com/@{account.handle.lstrip('@')}/video/photo_123"
+    )
+    assert init_payload["post_mode"] == "DIRECT_POST"
+    assert init_payload["media_type"] == "PHOTO"
+    assert init_payload["source_info"]["photo_images"] == [
+        "https://cdn.example.com/staged/image/sample.png"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tiktok_rejects_privacy_level_not_allowed_by_creator(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    sample_video: StagedMedia,
+    fake_storage: FakeStorage,
+) -> None:
+    account = seeded_accounts[Platform.TIKTOK]
+    post = _make_post(account, sample_video)
+    adapter = TikTokAdapter(test_settings)
+
+    with respx.mock:
+        respx.post("https://open.tiktokapis.com/v2/post/publish/creator_info/query/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": {"privacy_level_options": ["PUBLIC_TO_EVERYONE"]},
+                    "error": {"code": "ok"},
+                },
+            )
+        )
+        with pytest.raises(PermanentPublishError, match="not available"):
+            await adapter.publish("tok", account, post, sample_video, fake_storage)
+
+
+@pytest.mark.asyncio
+async def test_tiktok_video_chunk_upload_obeys_chunk_protocol(
+    test_settings: Settings,
+) -> None:
+    adapter = TikTokAdapter(test_settings)
+    total_size = 65 * 1024 * 1024
+    data = b"x" * total_size
+    observed: list[tuple[int, str, int]] = []
+
+    def capture_chunk(request: httpx.Request) -> httpx.Response:
+        content_range = request.headers["content-range"]
+        content_length = int(request.headers["content-length"])
+        observed.append((content_length, content_range, len(request.content)))
+        final_chunk = content_range.split("-")[1].split("/")[0] == str(total_size - 1)
+        return httpx.Response(201 if final_chunk else 206)
+
+    with respx.mock:
+        respx.put("https://open-upload.tiktokapis.com/video/upload").mock(
+            side_effect=capture_chunk
+        )
+        async with adapter._client(timeout=180.0) as client:
+            await adapter._upload_video_chunks(
+                client,
+                "https://open-upload.tiktokapis.com/video/upload",
+                data,
+                "video/mp4",
+            )
+
+    assert len(observed) == 6
+    assert sum(item[0] for item in observed) == total_size
+    assert all(item[0] == item[2] for item in observed)
+    assert observed[-1][0] == 15 * 1024 * 1024
