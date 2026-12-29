@@ -105,7 +105,7 @@ def test_inspect_video_uses_ffprobe_and_handles_missing(
     fake_stdout = json.dumps(
         {
             "streams": [{"codec_type": "video", "width": 1080, "height": 1920, "duration": "12.5"}],
-            "format": {"duration": "12.5"},
+            "format": {"duration": "12.5", "format_name": "mov,mp4,m4a,3gp,3g2,mj2"},
         }
     )
     monkeypatch.setattr(
@@ -116,3 +116,47 @@ def test_inspect_video_uses_ffprobe_and_handles_missing(
     assert meta.width == 1080
     assert meta.height == 1920
     assert meta.duration_seconds == 12.5
+
+
+@pytest.mark.asyncio
+async def test_duplicate_media_content_reuses_existing_object(
+    fake_storage: FakeStorage,
+) -> None:
+    png_bytes = _make_png_bytes(64, 64)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "image/png", "Content-Length": str(len(png_bytes))},
+            content=png_bytes,
+        )
+
+    transport = httpx.MockTransport(handler)
+    with get_session() as session:
+        first = await stage_media_from_url(
+            session, fake_storage, "https://93.184.216.34/first.png",
+            MediaType.IMAGE, 1024 * 1024, resolve_dns=False, transport=transport,
+        )
+        second = await stage_media_from_url(
+            session, fake_storage, "https://93.184.216.34/second.png",
+            MediaType.IMAGE, 1024 * 1024, resolve_dns=False, transport=transport,
+        )
+        assert first.id == second.id
+        assert first.sha256 == second.sha256
+        assert len(fake_storage.objects) == 1
+
+
+def test_dns_pinning_rejects_mixed_public_and_private_answers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.media_security import resolve_public_ip
+
+    monkeypatch.setattr(
+        "src.media_security.socket.getaddrinfo",
+        lambda *args, **kwargs: [
+            (2, 1, 6, "", ("93.184.216.34", 443)),
+            (2, 1, 6, "", ("10.0.0.8", 443)),
+        ],
+    )
+    with pytest.raises(SSRFBlockedError, match="non-public"):
+        resolve_public_ip("media.example", 443)
