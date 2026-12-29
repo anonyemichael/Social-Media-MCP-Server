@@ -1,4 +1,4 @@
-name: Cloudflare Worker
+name: Cloudflare Worker Compatibility
 
 on:
   pull_request:
@@ -8,12 +8,6 @@ on:
       - "src/**"
       - ".github/workflows/cloudflare-worker.yml"
   workflow_dispatch:
-    inputs:
-      deploy:
-        description: "Deploy to Cloudflare (requires configured account, Hyperdrive and secrets)"
-        type: boolean
-        required: true
-        default: false
 
 jobs:
   validate:
@@ -29,39 +23,10 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Install Worker dependencies
         run: uv sync
+      - name: Run Cloudflare configuration tests
+        run: uv run pytest -q test_runtime_config.py
       - name: Check Worker entrypoint syntax
-        run: uv run python -m compileall -q worker.py ../src
+        run: uv run python -m compileall -q worker.py runtime_config.py ../src
 
-  deploy:
-    if: github.event_name == 'workflow_dispatch' && inputs.deploy == true
-    needs: validate
-    runs-on: ubuntu-latest
-    environment: cloudflare-production
-    defaults:
-      run:
-        working-directory: cloudflare
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Install Worker tooling
-        run: uv sync
-      - name: Verify deployment prerequisites
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          HYPERDRIVE_CONFIG_ID: ${{ secrets.HYPERDRIVE_CONFIG_ID }}
-        run: |
-          test -n "$CLOUDFLARE_API_TOKEN"
-          test -n "$CLOUDFLARE_ACCOUNT_ID"
-          test -n "$HYPERDRIVE_CONFIG_ID"
-          sed -i "s/REPLACE_WITH_HYPERDRIVE_CONFIG_ID/$HYPERDRIVE_CONFIG_ID/" wrangler.toml
-      - name: Deploy Worker
-        uses: cloudflare/wrangler-action@v4
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          workingDirectory: cloudflare
-          command: deploy
+# Deployment is intentionally not wired into this workflow yet.
+# Do not deploy until cloudflare/CONTINUATION.md release gates are completed.
