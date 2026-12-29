@@ -36,6 +36,33 @@
   </div>
 </section>
 
+<section class="grid" aria-label="Queue overview">
+  {% for st in statuses %}
+  <a class="card" style="text-decoration:none;" href="/dashboard?status={{ st }}">
+    <span class="muted">{{ st.replace("_", " ") }}</span>
+    <strong style="font-size:1.35rem;">{{ queue_counts.get(st, 0) }}</strong>
+  </a>
+  {% endfor %}
+</section>
+
+<section class="card">
+  <h3 style="margin-top:0;">Recent media library</h3>
+  <div class="row">
+    {% for media in recent_media %}
+    <div class="card muted" style="min-width:120px;">
+      {% if media.media_type == 'image' %}
+      <img src="{{ media.url }}" alt="Recent staged media" loading="lazy" style="max-width:110px;max-height:90px;">
+      {% else %}
+      <span>Video</span>
+      {% endif %}
+      <small>{{ media.mime_type }}</small>
+    </div>
+    {% else %}
+    <span class="muted">No staged media yet.</span>
+    {% endfor %}
+  </div>
+</section>
+
 <nav class="tabs">
   {% for st in statuses %}
   <a class="tab {% if st == active_status %}active{% endif %}" href="/dashboard?status={{ st }}">
@@ -51,4 +78,11 @@
     <div class="card muted">No posts in <strong>{{ active_status }}</strong>.</div>
   {% endfor %}
 </section>
+{% if has_previous or has_next %}
+<nav class="tabs" aria-label="Queue pagination">
+  {% if has_previous %}<a class="tab" href="/dashboard?status={{ active_status }}&page={{ page - 1 }}">← Newer</a>{% endif %}
+  <span class="tab active" aria-current="page">Page {{ page }}</span>
+  {% if has_next %}<a class="tab" href="/dashboard?status={{ active_status }}&page={{ page + 1 }}">Older →</a>{% endif %}
+</nav>
+{% endif %}
 {% endblock %}
