@@ -304,7 +304,10 @@ def _is_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 
 def validate_external_url(url: str, resolve_dns: bool = True) -> str:
     """Validate that an external media URL is safe to fetch (prevents SSRF)."""
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError as exc:
+        raise SSRFBlockedError("Malformed media URL.") from exc
     if parsed.scheme not in {"http", "https"}:
         raise SSRFBlockedError(
             f"Disallowed URL scheme: {parsed.scheme!r}. Only http/https allowed."
@@ -321,7 +324,7 @@ def validate_external_url(url: str, resolve_dns: bool = True) -> str:
 
     lower_host = host.rstrip(".").lower()
     if lower_host in {"localhost", "metadata.google.internal", "metadata"} or lower_host.endswith(
-        ".local"
+        (".local", ".localhost", ".internal")
     ):
         raise SSRFBlockedError(f"Blocked internal hostname: {host}")
 
@@ -340,7 +343,7 @@ def validate_external_url(url: str, resolve_dns: bool = True) -> str:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         try:
             addr_info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except socket.gaierror as exc:
+        except OSError as exc:
             raise SSRFBlockedError(f"Could not resolve hostname {host!r}: {exc}") from exc
         if not addr_info:
             raise SSRFBlockedError(f"Hostname {host!r} resolved to no addresses.")
