@@ -235,3 +235,32 @@ async def test_worker_reconciles_read_timeout_after_request_may_have_reached_pla
         assert saved.status == QueueStatus.RECONCILIATION_REQUIRED
         assert saved.retry_count == 0
         assert "may have accepted" in (saved.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_rejected_refresh_token_deactivates_account_until_reconnected(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    fake_storage: FakeStorage,
+    cipher: TokenCipher,
+) -> None:
+    live_settings = test_settings.model_copy(update={"dry_run": False})
+    account = seeded_accounts[Platform.X]
+    post = _insert_post(account, status=QueueStatus.APPROVED)
+    with get_session() as session:
+        saved_account = session.get(SocialAccount, account.id)
+        assert saved_account is not None
+        saved_account.token_expires_at = utcnow() - timedelta(minutes=1)
+
+    with respx.mock:
+        respx.post("https://api.x.com/2/oauth2/token").mock(
+            return_value=httpx.Response(400, json={"error": "invalid_grant"})
+        )
+        await run_tick(live_settings, fake_storage, cipher=cipher)
+
+    with get_session() as session:
+        saved_post = session.get(PostQueue, post.id)
+        saved_account = session.get(SocialAccount, account.id)
+        assert saved_post is not None and saved_post.status == QueueStatus.FAILED
+        assert saved_account is not None and saved_account.is_active is False
+        assert "reconnect" in (saved_post.error_message or "").lower()
