@@ -188,12 +188,16 @@ class OAuthJWTVerifier:
                 options={
                     "require": ["exp", "iat", "sub", "iss", "aud"],
                     "verify_aud": True,
-                    "verify_iss": True,
+                    "verify_iss": False,
                 },
                 leeway=30,
             )
         except jwt.PyJWTError as exc:
             raise AuthError("Token validation failed.") from exc
+
+        token_issuer = claims.get("iss")
+        if not isinstance(token_issuer, str) or token_issuer.rstrip("/") != self.issuer_url:
+            raise AuthError("Token issuer mismatch.")
 
         sub = claims.get("sub")
         if not isinstance(sub, str) or not sub:
