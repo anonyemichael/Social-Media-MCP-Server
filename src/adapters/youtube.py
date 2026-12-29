@@ -165,13 +165,19 @@ class YouTubeAdapter(BaseSocialAdapter):
                         content=file_bytes,
                     )
                 except (httpx.ReadTimeout, httpx.WriteTimeout) as exc:
-                    raise PublishOutcomeUnknown("YouTube upload timed out; the remote upload outcome is unknown.") from exc
-                raise_for_platform_response(put_resp, "YouTube video binary upload", ambiguous_on_server_error=True)
+                    raise PublishOutcomeUnknown(
+                        "YouTube upload timed out; the remote upload outcome is unknown."
+                    ) from exc
+                raise_for_platform_response(
+                    put_resp, "YouTube video binary upload", ambiguous_on_server_error=True
+                )
                 data = put_resp.json()
 
             video_id = str(data.get("id", ""))
             if not video_id:
-                raise PublishOutcomeUnknown("YouTube may have created the video but returned no video ID.")
+                raise PublishOutcomeUnknown(
+                    "YouTube may have created the video but returned no video ID."
+                )
             return PublishResult(
                 platform_post_id=video_id,
                 published_url=f"https://www.youtube.com/watch?v={video_id}",
