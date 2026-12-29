@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 
 from src.adapters.base import (
     AccountAuthResult,
@@ -13,6 +13,7 @@ from src.adapters.base import (
     PublishOutcomeUnknown,
     PublishResult,
     RefreshedTokens,
+    TransientPublishError,
     poll_until_ready,
     raise_for_platform_response,
 )
@@ -28,6 +29,26 @@ API_BASE = "https://api.linkedin.com/rest"
 class LinkedInAdapter(BaseSocialAdapter):
     platform = Platform.LINKEDIN
     scopes = ("openid", "profile", "w_member_social")
+
+    @staticmethod
+    def _validated_upload_url(value: str) -> str:
+        parsed = urlparse(value)
+        host = (parsed.hostname or "").lower()
+        allowed_host = (
+            host == "linkedin.com"
+            or host.endswith(".linkedin.com")
+            or host == "licdn.com"
+            or host.endswith(".licdn.com")
+        )
+        if (
+            parsed.scheme != "https"
+            or not allowed_host
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.port is not None
+        ):
+            raise PermanentPublishError("LinkedIn returned an invalid media upload URL.")
+        return value
 
     def _rest_headers(self, access_token: str) -> dict[str, str]:
         return {
@@ -130,7 +151,10 @@ class LinkedInAdapter(BaseSocialAdapter):
                 upload_url = val.get("uploadUrl")
                 image_urn = val.get("image")
                 if not upload_url or not image_urn:
-                    raise PermanentPublishError(f"LinkedIn image init invalid response: {val}")
+                    raise PermanentPublishError(
+                        "LinkedIn image init returned incomplete upload details."
+                    )
+                upload_url = self._validated_upload_url(str(upload_url))
 
                 put_resp = await client.put(
                     upload_url,
@@ -180,8 +204,9 @@ class LinkedInAdapter(BaseSocialAdapter):
                     start = int(part["firstByte"])
                     end = int(part["lastByte"]) + 1
                     chunk = raw[start:end]
+                    upload_url = self._validated_upload_url(str(part["uploadUrl"]))
                     put_resp = await client.put(
-                        part["uploadUrl"],
+                        upload_url,
                         headers={
                             "Authorization": f"Bearer {access_token}",
                             "Content-Type": "application/octet-stream",
@@ -190,8 +215,11 @@ class LinkedInAdapter(BaseSocialAdapter):
                     )
                     raise_for_platform_response(put_resp, "LinkedIn video chunk upload")
                     etag = put_resp.headers.get("etag", "")
-                    if etag:
-                        etags.append(etag)
+                    if not etag:
+                        raise TransientPublishError(
+                            "LinkedIn video part upload did not return its required ETag."
+                        )
+                    etags.append(etag)
 
                 fin_resp = await client.post(
                     f"{API_BASE}/videos?action=finalizeUpload",

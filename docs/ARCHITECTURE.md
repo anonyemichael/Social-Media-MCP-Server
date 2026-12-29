@@ -55,7 +55,24 @@ Keep `DRY_RUN=true` during setup and testing. A dry run is a simulation, not pro
 
 The adapter registry in `src/adapters/__init__.py` maps each platform enum to its implementation: YouTube, TikTok, Instagram, X, and LinkedIn.
 
-Shared upload, polling, token-refresh, and error behavior belongs in `src/adapters/base.py`. Platform-specific endpoints and payloads belong in the corresponding adapter module.
+Shared upload, polling, token-refresh, and provider-error classification belongs in src/adapters/base.py. Platform-specific endpoints and payloads belong in the corresponding adapter module.
+
+### Platform integration requirements
+
+- TikTok Direct Post queries creator information before every post and respects the creator's current privacy options and maximum video duration. Direct Post requires the video.publish scope and an app audit before public visibility is available. File uploads follow TikTok's chunk protocol; URL transfers and photo posts require a verified HTTPS domain. The current queue schema supports one staged photo per post.
+- TikTok photo posts use PULL_FROM_URL only. Configure TIKTOK_VERIFIED_DOMAIN to the exact hostname verified in the TikTok Developer Portal before enabling this mode.
+- Instagram currently uses the Facebook Login / Instagram Graph API path and expects an eligible professional Instagram account linked to a Facebook Page. Instagram Login is a separate supported integration path and does not use the same OAuth scopes or host.
+- YouTube uploads default to private. The application does not make a made-for-kids declaration on behalf of the account owner.
+- X media publishing uses the single-request endpoint for small images and chunked upload/finalize/status endpoints for GIFs and video. LinkedIn REST Posts use user-authorized access tokens; each signed upload URL is restricted to HTTPS LinkedIn/LICDN hosts. LinkedIn organization publishing requires additional organization scopes and authorization checks not currently implemented.
+- LinkedIn's version header and Meta's Graph API version are configurable and should be kept current as upstream versions are released.
+
+### Official API references
+
+- TikTok [Direct Post guide](https://developers.tiktok.com/docs/en/content-posting-api-get-started), [media transfer and chunk rules](https://developers.tiktok.com/docs/en/content-posting-api-media-transfer-guide), and [user info fields/scopes](https://developers.tiktok.com/docs/en/tiktok-api-v2-get-user-info/).
+- LinkedIn [Marketing API versioning](https://learn.microsoft.com/linkedin/marketing/versioning).
+- Meta [Graph API version lifecycle](https://developers.facebook.com/docs/graph-api/changelog/versions/) and [server-side Graph API security](https://developers.facebook.com/docs/graph-api/guides/secure-requests).
+- YouTube [videos.insert](https://developers.google.com/youtube/v3/docs/videos/insert) and [OAuth web-server flow](https://developers.google.com/identity/protocols/oauth2/web-server).
+- X [Media API client reference](https://docs.x.com/xdks/python/reference/clients/media) and [Media upload status](https://docs.x.com/x-api/media/get-media-upload-status).
 
 ## Database and worker guarantees
 
@@ -78,4 +95,5 @@ The deployment files describe the current container-based setup; they do not gua
 - An administrator must reconcile an ambiguous outcome in the dashboard: record the platform post ID (and optional HTTPS URL) if it exists, or explicitly confirm that no post exists before retrying. Both actions are recorded in the audit log.
 - Safe connection-establishment failures and transient HTTP responses use capped exponential backoff with jitter. HTTP `Retry-After` is honored for numeric and HTTP-date values, capped at one hour. Read/write timeouts, transport failures after a connection is established, and ambiguous server failures on final publish calls move to reconciliation instead of being retried.
 - The worker claims one job per replica at a time so jobs are not left waiting in a publishing lease behind a long upload. Per-account hourly capacity counts published posts, in-flight reservations, and unresolved ambiguous outcomes, serialized by the account row lock.
-- Token refresh is serialized with a PostgreSQL account-row lock so rotating refresh tokens are not raced by worker replicas. Ambiguous refresh outcomes require account reconnection rather than blind repeated refresh calls.\n- This is **not exactly-once delivery**. Providers do not expose a common idempotency contract across all five adapters. Ambiguous outcomes are held for reconciliation rather than claiming a guarantee the platform APIs cannot provide.
+- Token refresh is serialized with a PostgreSQL account-row lock so rotating refresh tokens are not raced by worker replicas. Ambiguous refresh outcomes require account reconnection rather than blind repeated refresh calls.
+- This is **not exactly-once delivery**. Providers do not expose a common idempotency contract across all five adapters. Ambiguous outcomes are held for reconciliation rather than claiming a guarantee the platform APIs cannot provide.

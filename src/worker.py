@@ -379,6 +379,15 @@ async def process_claimed_post(
             if post and post.status == QueueStatus.PUBLISHING:
                 post.status = QueueStatus.FAILED
                 post.error_message = str(exc)
+                if isinstance(exc, TokenRefreshError) and post.account is not None:
+                    post.account.is_active = False
+                    log_audit(
+                        session,
+                        AuditActor.WORKER,
+                        "social_account_requires_reauthorization",
+                        queue_id=post.id,
+                        details={"platform": post.account.platform.value},
+                    )
                 log_audit(
                     session,
                     AuditActor.WORKER,

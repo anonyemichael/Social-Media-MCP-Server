@@ -79,9 +79,52 @@ def raise_for_platform_response(
     *,
     ambiguous_on_server_error: bool = False,
 ) -> None:
-    """Classify HTTP responses into TransientPublishError vs PermanentPublishError."""
+    """Classify HTTP and provider-level errors without leaking response bodies."""
     if resp.status_code < 400:
+        if resp.content:
+            try:
+                payload = resp.json()
+            except ValueError:
+                payload = None
+            if isinstance(payload, dict):
+                error = payload.get("error")
+                provider_errors = payload.get("errors")
+                if isinstance(error, dict):
+                    code = str(error.get("code", "")).strip().lower()
+                    message_text = str(error.get("message", "")).strip()
+                    if error and (
+                        code not in {"ok", "0"}
+                        or (message_text and code not in {"ok", "0"})
+                    ):
+                        if code in {
+                            "190",
+                            "invalid_token",
+                            "token_expired",
+                            "access_token_expired",
+                        }:
+                            raise TokenRefreshError(
+                                f"{context} rejected the access token; "
+                                "reconnect the social account."
+                            )
+                        if error.get("is_transient") or any(
+                            token in code
+                            for token in ("rate_limit", "temporarily", "internal", "server")
+                        ):
+                            raise TransientPublishError(
+                                f"{context} returned a temporary provider error."
+                            )
+                        raise PermanentPublishError(
+                            f"{context} returned a provider error (code={code or 'unknown'})."
+                        )
+                elif isinstance(error, str) and error.strip():
+                    raise PermanentPublishError(f"{context} returned a provider error.")
+                if isinstance(provider_errors, list) and provider_errors:
+                    raise PermanentPublishError(f"{context} returned provider validation errors.")
         return
+    if resp.status_code == 401:
+        raise TokenRefreshError(
+            f"{context} rejected the access token; reconnect the social account."
+        )
     message = f"{context} failed (HTTP {resp.status_code})."
     if ambiguous_on_server_error and (resp.status_code == 408 or resp.status_code >= 500):
         raise PublishOutcomeUnknown(
@@ -235,6 +278,10 @@ async def ensure_fresh_token(
                 "OAuth token refresh outcome is uncertain; reconnect the social account."
             ) from exc
         raise
+    except PermanentPublishError as exc:
+        raise TokenRefreshError(
+            f"{account.platform.value} authorization was rejected; reconnect this social account."
+        ) from exc
     except (
         httpx.ReadTimeout,
         httpx.WriteTimeout,

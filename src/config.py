@@ -59,8 +59,9 @@ class Settings(BaseSettings):
         "SELF_ONLY", "MUTUAL_FOLLOW_FRIENDS", "FOLLOWER_OF_CREATOR", "PUBLIC_TO_EVERYONE"
     ] = "SELF_ONLY"
     tiktok_upload_mode: Literal["FILE_UPLOAD", "PULL_FROM_URL"] = "FILE_UPLOAD"
-    linkedin_api_version: str = "202601"
-    meta_graph_api_version: str = "v21.0"
+    tiktok_verified_domain: str = ""
+    linkedin_api_version: str = "202611"
+    meta_graph_api_version: str = "v27.0"
 
     youtube_client_id: str = ""
     youtube_client_secret: str = ""
@@ -72,6 +73,19 @@ class Settings(BaseSettings):
     x_client_secret: str = ""
     linkedin_client_id: str = ""
     linkedin_client_secret: str = ""
+
+    @field_validator("tiktok_verified_domain")
+    @classmethod
+    def normalize_tiktok_verified_domain(cls, value: str) -> str:
+        domain = value.strip().lower().rstrip(".")
+        if domain and (
+            "/" in domain
+            or ":" in domain
+            or "@" in domain
+            or " " in domain
+        ):
+            raise ValueError("TIKTOK_VERIFIED_DOMAIN must be a hostname only")
+        return domain
 
     @field_validator("public_base_url", "s3_public_base_url")
     @classmethod

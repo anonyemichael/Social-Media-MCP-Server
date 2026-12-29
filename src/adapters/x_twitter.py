@@ -24,8 +24,9 @@ TOKEN_URL = "https://api.x.com/2/oauth2/token"
 USERS_ME_URL = "https://api.x.com/2/users/me"
 TWEETS_URL = "https://api.x.com/2/tweets"
 MEDIA_INIT_URL = "https://api.x.com/2/media/upload/initialize"
+MEDIA_SIMPLE_UPLOAD_URL = "https://api.x.com/2/media/upload"
 MEDIA_UPLOAD_URL = "https://api.x.com/2/media/upload"
-CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB per segment (under X 5 MB chunk limit)
+CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB per segment (under X 8 MB chunk limit)
 
 
 class XTwitterAdapter(BaseSocialAdapter):
@@ -122,6 +123,30 @@ class XTwitterAdapter(BaseSocialAdapter):
             temp_path = storage.download_to_temp(media.r2_key)
             raw = temp_path.read_bytes()
             async with self._client(timeout=120.0) as client:
+                if media.media_type == MediaType.IMAGE and media.mime_type != "image/gif":
+                    if len(raw) > 5 * 1024 * 1024:
+                        raise PermanentPublishError(
+                            "X single-request image uploads must not exceed 5 MB."
+                        )
+                    image_resp = await client.post(
+                        MEDIA_SIMPLE_UPLOAD_URL,
+                        headers=auth_headers,
+                        data={"media_category": "tweet_image"},
+                        files={"media": ("upload", raw, media.mime_type)},
+                    )
+                    raise_for_platform_response(image_resp, "X image upload")
+                    image_data = image_resp.json()
+                    image_id = (
+                        image_data.get("data", {}).get("id")
+                        or image_data.get("media_id_string")
+                        or str(image_data.get("media_id", ""))
+                    )
+                    if not image_id:
+                        raise PermanentPublishError(
+                            "X image upload did not return a media ID."
+                        )
+                    return str(image_id)
+
                 init_resp = await client.post(
                     MEDIA_INIT_URL,
                     headers={**auth_headers, "Content-Type": "application/json"},

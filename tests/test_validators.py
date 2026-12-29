@@ -67,16 +67,33 @@ def test_instagram_requires_media_and_checks_ratio() -> None:
     assert any("9:16" in w for w in res.warnings)
 
 
-def test_tiktok_requires_video_only() -> None:
+def test_tiktok_supports_video_and_verified_domain_photo_media() -> None:
     assert validate_post_content(Platform.TIKTOK, "hi").valid is False
+    ok_video = validate_post_content(
+        Platform.TIKTOK, "hi", media=_media(MediaType.VIDEO, duration=15.0)
+    )
+    assert ok_video.valid is True
+
+    ok_photo = _media(MediaType.IMAGE, duration=None, width=1080, height=1080)
+    assert validate_post_content(Platform.TIKTOK, "photo", media=ok_photo).valid is True
+
+    unsupported_photo = _media(
+        MediaType.IMAGE, duration=None, width=1080, height=1080, mime="image/png"
+    )
+    assert validate_post_content(Platform.TIKTOK, "photo", media=unsupported_photo).valid is False
+
+    oversized_photo = _media(
+        MediaType.IMAGE, size=21 * MB, duration=None, width=1080, height=1080
+    )
+    assert validate_post_content(Platform.TIKTOK, "photo", media=oversized_photo).valid is False
+
+    oversized_dimensions = _media(
+        MediaType.IMAGE, duration=None, width=1200, height=1080
+    )
     assert (
-        validate_post_content(
-            Platform.TIKTOK, "hi", media=_media(MediaType.IMAGE, duration=None)
-        ).valid
+        validate_post_content(Platform.TIKTOK, "photo", media=oversized_dimensions).valid
         is False
     )
-    ok = validate_post_content(Platform.TIKTOK, "hi", media=_media(MediaType.VIDEO, duration=15.0))
-    assert ok.valid is True
 
 
 def test_youtube_requires_title_and_video() -> None:
