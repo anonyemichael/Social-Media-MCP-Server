@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import io
 import json
 import subprocess
@@ -217,7 +218,7 @@ async def test_download_rejects_compressed_http_body() -> None:
         return httpx.Response(
             200,
             headers={"Content-Type": "image/png", "Content-Encoding": "gzip"},
-            content=b"compressed",
+            content=gzip.compress(b"compressed"),
         )
 
     with pytest.raises(MediaDownloadError, match="Compressed HTTP"):
