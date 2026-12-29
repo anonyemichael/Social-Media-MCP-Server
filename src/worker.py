@@ -16,6 +16,7 @@ from sqlalchemy.orm import selectinload
 from src.adapters import get_adapter
 from src.adapters.base import (
     PermanentPublishError,
+    PublishOutcomeUnknown,
     TokenRefreshError,
     TransientPublishError,
     ensure_fresh_token,
@@ -289,7 +290,33 @@ async def process_claimed_post(
                 )
         return QueueStatus.SIMULATED if settings.dry_run else QueueStatus.PUBLISHED
 
-    except (TransientPublishError, httpx.TimeoutException, httpx.NetworkError) as exc:
+    except (PublishOutcomeUnknown, httpx.TransportError) as exc:
+        with get_session() as session:
+            post = session.get(PostQueue, post_id)
+            if not post:
+                return QueueStatus.FAILED
+            if post.status != QueueStatus.PUBLISHING:
+                return post.status
+            post.status = QueueStatus.RECONCILIATION_REQUIRED
+            post.error_message = (
+                "The platform may have accepted this post, but the worker could not confirm the result. "
+                "Check the destination platform before retrying."
+            )
+            log_audit(
+                session,
+                AuditActor.WORKER,
+                "publish_outcome_requires_reconciliation",
+                queue_id=post.id,
+                details={"error_type": type(exc).__name__},
+            )
+        return QueueStatus.RECONCILIATION_REQUIRED
+
+    except (
+        TransientPublishError,
+        httpx.ConnectTimeout,
+        httpx.ConnectError,
+        httpx.PoolTimeout,
+    ) as exc:
         with get_session() as session:
             post = session.get(PostQueue, post_id)
             if not post:
