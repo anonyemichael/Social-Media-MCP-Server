@@ -480,10 +480,15 @@ def create_app() -> FastAPI:
             if post.status == QueueStatus.RECONCILIATION_REQUIRED and not confirm_not_published:
                 raise HTTPException(
                     status_code=409,
-                    detail="Verify the destination platform and confirm the post was not published.",
+                    detail=(
+                        "Verify the destination platform and confirm the post was not published."
+                    ),
                 )
             if post.status not in {QueueStatus.FAILED, QueueStatus.RECONCILIATION_REQUIRED}:
-                raise HTTPException(status_code=409, detail="Only failed or reconciled posts can be retried.")
+                raise HTTPException(
+                    status_code=409,
+                    detail="Only failed or reconciled posts can be retried.",
+                )
             reconciled = post.status == QueueStatus.RECONCILIATION_REQUIRED
             post.status = QueueStatus.APPROVED
             post.retry_count = 0
