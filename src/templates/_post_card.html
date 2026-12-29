@@ -37,6 +37,12 @@
     {% if post.status == 'pending_review' %}
     <form hx-post="/dashboard/posts/{{ post.id }}/approve" hx-target="#post-{{ post.id }}" hx-swap="outerHTML">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      {% if post.platform == 'tiktok' %}
+      <label class="muted" style="font-size:0.85rem; max-width:420px;">
+        <input type="checkbox" name="tiktok_consent" value="confirmed" required>
+        I confirm that this content should be sent to TikTok. I understand visibility uses the configured privacy level and is checked against this creator's current options. TikTok may restrict this app to private posts until its audit is passed.
+      </label>
+      {% endif %}
       <button class="btn btn-ok" type="submit">Approve</button>
     </form>
     {% endif %}
