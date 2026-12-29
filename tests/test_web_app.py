@@ -8,7 +8,7 @@ from urllib.parse import parse_qs, urlparse
 
 from fastapi.testclient import TestClient
 
-from src.db import Platform, SocialAccount
+from src.db import Platform, PostQueue, QueueStatus, SocialAccount, get_session, utcnow
 from src.mcp_server import queue_post_for_review
 from src.security import verify_signed_payload
 from src.web_app import create_app
@@ -191,3 +191,51 @@ def test_social_oauth_pkce_verifier_is_not_exposed_in_state(
         assert state_data["state"] == provider_state
         assert isinstance(state_data["verifier"], str)
         assert len(state_data["verifier"]) >= 43
+
+
+def test_ambiguous_publish_requires_platform_check_before_retry(
+    seeded_accounts: dict[Platform, SocialAccount],
+) -> None:
+    account = seeded_accounts[Platform.X]
+    with get_session() as session:
+        post = PostQueue(
+            account_id=account.id,
+            platform=Platform.X.value,
+            caption="Potentially published post",
+            scheduled_for_utc=utcnow(),
+            status=QueueStatus.RECONCILIATION_REQUIRED,
+            error_message="Publishing outcome is unknown.",
+        )
+        session.add(post)
+        session.flush()
+        queue_id = str(post.id)
+
+    app = create_app()
+    with TestClient(app) as client:
+        login_csrf = _extract_login_csrf(client.get("/login").text)
+        client.post(
+            "/login",
+            data={"admin_token": "test-admin-secret-token", "csrf_token": login_csrf},
+        )
+        dashboard = client.get("/dashboard?status=reconciliation_required")
+        assert dashboard.status_code == 200
+        assert "Check the destination platform" in dashboard.text
+        csrf = _extract_csrf(dashboard.text)
+
+        missing_confirmation = client.post(
+            f"/dashboard/posts/{queue_id}/retry",
+            data={"csrf_token": csrf},
+        )
+        assert missing_confirmation.status_code == 409
+
+        confirmed = client.post(
+            f"/dashboard/posts/{queue_id}/retry",
+            data={"csrf_token": csrf, "confirm_not_published": "true"},
+        )
+        assert confirmed.status_code == 200
+        assert "approved" in confirmed.text
+
+    with get_session() as session:
+        saved = session.get(PostQueue, queue_id)
+        assert saved is not None
+        assert saved.status == QueueStatus.APPROVED
