@@ -223,6 +223,7 @@ def test_platform_retry_after_and_timeout_classification() -> None:
     with pytest.raises(TransientPublishError) as exc_info:
         raise_for_platform_response(response, "X publish")
     assert exc_info.value.retry_after_seconds == 90
+    assert exc_info.value.status_code == 429
 
     with pytest.raises(TransientPublishError):
         raise_for_platform_response(httpx.Response(408), "X publish")
