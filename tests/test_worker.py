@@ -11,7 +11,12 @@ import respx
 from src.config import Settings
 from src.db import Platform, PostQueue, QueueStatus, SocialAccount, ensure_utc, get_session, utcnow
 from src.security import TokenCipher
-from src.worker import backoff_seconds, recover_stale_publishing, run_tick
+from src.worker import (
+    _has_account_rate_capacity,
+    backoff_seconds,
+    recover_stale_publishing,
+    run_tick,
+)
 from tests.conftest import FakeStorage
 
 
@@ -188,3 +193,23 @@ async def test_worker_retries_network_timeouts(
         assert saved.status == QueueStatus.APPROVED
         assert saved.retry_count == 1
         assert "retry scheduled" in (saved.error_message or "")
+
+
+def test_hourly_rate_slots_include_in_flight_posts(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+) -> None:
+    account = seeded_accounts[Platform.X]
+    first = _insert_post(
+        account,
+        status=QueueStatus.PUBLISHING,
+        updated_delta=timedelta(seconds=-2),
+    )
+    second = _insert_post(
+        account,
+        status=QueueStatus.PUBLISHING,
+        updated_delta=timedelta(seconds=-1),
+    )
+
+    assert _has_account_rate_capacity(first.id, account.id, max_posts_per_hour=1)
+    assert not _has_account_rate_capacity(second.id, account.id, max_posts_per_hour=1)
