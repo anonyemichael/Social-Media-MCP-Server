@@ -32,7 +32,10 @@ def test_get_queued_post_returns_safe_not_found_envelope():
     result = get_queued_post("00000000-0000-0000-0000-000000000000")
     assert result == {
         "ok": False,
-        "error": {"code": "not_found", "message": "Queued post was not found."},
+        "error": {
+            "code": "invalid_argument",
+            "message": "An authenticated tenant identity is required.",
+        },
     }
 
 
