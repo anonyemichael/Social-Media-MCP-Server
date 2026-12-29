@@ -169,7 +169,7 @@ The Compose stack includes PostgreSQL, a one-shot migration service, the API/MCP
 
 The MCP server exposes tools for listing connected accounts and token health, staging media, validating drafts, adding posts to the review queue, listing and editing queued posts, and approving or rejecting posts.
 
-Tool names and argument schemas are defined in `src/mcp_server.py`. Use the tool descriptions exposed by your MCP client as the authoritative interface.
+The interface includes account discovery, secure media staging, draft validation, review-queue management, safe post lookup, and paginated media/history reads. Tool names and argument schemas are defined in `src/mcp_server.py`. See the [MCP Tool Reference](docs/MCP_TOOL_REFERENCE.md) for the complete tool list, response contracts, safety rules, and workflow examples.
 
 ## Configuration and safety
 

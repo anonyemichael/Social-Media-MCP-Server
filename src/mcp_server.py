@@ -1,4 +1,4 @@
-"""MCP server exposing all 7 social media scheduling and review queue tools."""
+"""MCP interface for safe social account, media, draft, and publishing workflows."""
 
 from __future__ import annotations
 
@@ -428,4 +428,169 @@ def approve_or_reject_post(
             "platform": post.platform,
             "status": post.status.value,
             "scheduled_for_utc": sched.isoformat() if sched else None,
+        }
+
+
+def _page_bounds(limit: int, offset: int) -> tuple[int, int]:
+    """Validate bounded offset pagination shared by read-only MCP tools."""
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
+        raise ValueError("limit must be an integer between 1 and 100.")
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError("offset must be a non-negative integer.")
+    return limit, offset
+
+
+@mcp.tool()
+def get_queued_post(queue_id: str) -> dict[str, Any]:
+    """Get one queued post by UUID, including status and safe publishing metadata.
+
+    Returns no OAuth credentials, provider tokens, storage keys, or internal database data.
+    """
+    try:
+        post_uuid = _parse_uuid(queue_id, "queue_id")
+    except ValueError as exc:
+        return {"ok": False, "error": {"code": "invalid_argument", "message": str(exc)}}
+
+    with get_session() as session:
+        post = session.get(PostQueue, post_uuid)
+        if post is None:
+            return {
+                "ok": False,
+                "error": {"code": "not_found", "message": "Queued post was not found."},
+            }
+        scheduled = ensure_utc(post.scheduled_for_utc)
+        published = ensure_utc(post.published_at)
+        return {
+            "ok": True,
+            "data": {
+                "queue_id": str(post.id),
+                "account_id": str(post.account_id),
+                "platform": post.platform,
+                "handle": post.account.handle if post.account else None,
+                "title": post.title,
+                "caption": post.caption,
+                "media_url": post.media.public_url if post.media else None,
+                "media_type": post.media.media_type.value if post.media else None,
+                "status": post.status.value,
+                "scheduled_for_utc": scheduled.isoformat() if scheduled else None,
+                "published_at_utc": published.isoformat() if published else None,
+                "published_url": post.published_url,
+                "retry_count": post.retry_count,
+                "error_message": post.error_message,
+            },
+        }
+
+
+@mcp.tool()
+def list_staged_media(limit: int = 20, offset: int = 0) -> dict[str, Any]:
+    """List staged media using offset pagination (limit 1-100; offset >= 0).
+
+    Returns media metadata and public delivery URLs only; storage credentials and object keys
+    are never exposed. Use the returned media_id when validating or queuing a draft.
+    """
+    try:
+        page_size, page_offset = _page_bounds(limit, offset)
+    except ValueError as exc:
+        return {"ok": False, "error": {"code": "invalid_argument", "message": str(exc)}}
+
+    with get_session() as session:
+        stmt = (
+            select(StagedMedia)
+            .order_by(StagedMedia.created_at.desc(), StagedMedia.id.desc())
+            .offset(page_offset)
+            .limit(page_size + 1)
+        )
+        rows = session.execute(stmt).scalars().all()
+        has_more = len(rows) > page_size
+        items = rows[:page_size]
+        return {
+            "ok": True,
+            "data": [
+                {
+                    "media_id": str(item.id),
+                    "media_type": item.media_type.value,
+                    "mime_type": item.mime_type,
+                    "public_url": item.public_url,
+                    "file_size_bytes": item.file_size_bytes,
+                    "width": item.width,
+                    "height": item.height,
+                    "duration_seconds": item.duration_seconds,
+                    "created_at_utc": ensure_utc(item.created_at).isoformat(),
+                }
+                for item in items
+            ],
+            "pagination": {
+                "limit": page_size,
+                "offset": page_offset,
+                "has_more": has_more,
+                "next_offset": page_offset + page_size if has_more else None,
+            },
+        }
+
+
+@mcp.tool()
+def list_post_history(
+    status: str | None = None,
+    account_id: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """List publishing history with optional status/account filters and offset pagination.
+
+    Status may be any queue status (including published, simulated, failed, and
+    reconciliation_required). Results are newest-first. This is operational history,
+    not provider analytics; platform metric snapshots are not fabricated.
+    """
+    try:
+        page_size, page_offset = _page_bounds(limit, offset)
+        account_uuid = _parse_uuid(account_id, "account_id") if account_id else None
+        queue_status = QueueStatus(status.lower()) if status else None
+    except (ValueError, AttributeError) as exc:
+        return {"ok": False, "error": {"code": "invalid_argument", "message": str(exc)}}
+
+    with get_session() as session:
+        stmt = select(PostQueue)
+        if queue_status is not None:
+            stmt = stmt.where(PostQueue.status == queue_status)
+        if account_uuid is not None:
+            stmt = stmt.where(PostQueue.account_id == account_uuid)
+        stmt = (
+            stmt.order_by(PostQueue.created_at.desc(), PostQueue.id.desc())
+            .offset(page_offset)
+            .limit(page_size + 1)
+        )
+        rows = session.execute(stmt).scalars().all()
+        has_more = len(rows) > page_size
+        items = rows[:page_size]
+        return {
+            "ok": True,
+            "data": [
+                {
+                    "queue_id": str(post.id),
+                    "account_id": str(post.account_id),
+                    "platform": post.platform,
+                    "handle": post.account.handle if post.account else None,
+                    "title": post.title,
+                    "caption": post.caption,
+                    "status": post.status.value,
+                    "scheduled_for_utc": (
+                        ensure_utc(post.scheduled_for_utc).isoformat()
+                        if post.scheduled_for_utc else None
+                    ),
+                    "published_at_utc": (
+                        ensure_utc(post.published_at).isoformat()
+                        if post.published_at else None
+                    ),
+                    "published_url": post.published_url,
+                    "retry_count": post.retry_count,
+                    "error_message": post.error_message,
+                }
+                for post in items
+            ],
+            "pagination": {
+                "limit": page_size,
+                "offset": page_offset,
+                "has_more": has_more,
+                "next_offset": page_offset + page_size if has_more else None,
+            },
         }
