@@ -140,40 +140,64 @@ class OAuthJWTVerifier:
         kid = header.get("kid")
         alg = header.get("alg")
         if alg not in {"RS256", "RS384", "RS512", "ES256", "ES384"}:
-            raise AuthError(f"Unsupported JWT signing algorithm: {alg}")
+            raise AuthError("Unsupported JWT signing algorithm.")
+        if not kid:
+            raise AuthError("JWT key id (kid) is required.")
+        if not self.issuer_url or not self.audience or not self.jwks_url:
+            raise AuthError("OAuth issuer, JWKS URL, and audience must all be configured.")
+        parsed_jwks_url = urlparse(self.jwks_url)
+        if parsed_jwks_url.scheme != "https" or not parsed_jwks_url.hostname:
+            raise AuthError("JWKS URL must be an absolute HTTPS URL.")
 
         jwks = await self._get_jwks()
         jwk_match = next(
-            (k for k in jwks.get("keys", []) if kid is None or k.get("kid") == kid), None
+            (
+                k for k in jwks.get("keys", [])
+                if k.get("kid") == kid
+                and k.get("use", "sig") == "sig"
+                and k.get("alg", alg) == alg
+                and ((alg.startswith("RS") and k.get("kty") == "RSA")
+                     or (alg.startswith("ES") and k.get("kty") == "EC"))
+            ),
+            None,
         )
         if jwk_match is None:
             jwks = await self._get_jwks(force_refresh=True)
             jwk_match = next(
-                (k for k in jwks.get("keys", []) if kid is None or k.get("kid") == kid), None
+                (
+                    k for k in jwks.get("keys", [])
+                    if k.get("kid") == kid
+                    and k.get("use", "sig") == "sig"
+                    and k.get("alg", alg) == alg
+                    and ((alg.startswith("RS") and k.get("kty") == "RSA")
+                         or (alg.startswith("ES") and k.get("kty") == "EC"))
+                ),
+                None,
             )
         if jwk_match is None:
             raise AuthError("Signing key (kid) not found in JWKS.")
 
         public_key = self._build_key_from_jwk(jwk_match)
-        options = {"verify_aud": bool(self.audience), "verify_iss": False}
         try:
             claims = jwt.decode(
                 token,
                 key=public_key,
                 algorithms=[alg],
-                audience=self.audience or None,
-                options=options,
+                audience=self.audience,
+                issuer=self.issuer_url,
+                options={
+                    "require": ["exp", "iat", "sub", "iss", "aud"],
+                    "verify_aud": True,
+                    "verify_iss": True,
+                },
+                leeway=30,
             )
         except jwt.PyJWTError as exc:
-            raise AuthError(f"Token validation failed: {exc}") from exc
-
-        # Issuer comparison tolerant of a single trailing slash (common across Auth0/Clerk/etc.)
-        if self.issuer_url:
-            token_iss = str(claims.get("iss", "")).rstrip("/")
-            if token_iss != self.issuer_url:
-                raise AuthError("Token issuer mismatch.")
+            raise AuthError("Token validation failed.") from exc
 
         sub = claims.get("sub")
+        if not isinstance(sub, str) or not sub:
+            raise AuthError("Token subject is missing.")
         if self.allowed_owner_sub and sub != self.allowed_owner_sub:
             raise AuthError("Token subject is not authorized to access this server.")
 
@@ -226,7 +250,8 @@ def verify_signed_payload(token: str, secret: str) -> dict[str, Any] | None:
         if not hmac.compare_digest(_b64url_encode(expected), sig_str):
             return None
         payload = json.loads(_b64url_decode(encoded).decode("utf-8"))
-        if int(payload.get("_exp", 0)) < int(time.time()):
+        expiry = payload.get("_exp")
+        if not isinstance(expiry, int) or expiry <= int(time.time()):
             return None
         return payload
     except Exception:
