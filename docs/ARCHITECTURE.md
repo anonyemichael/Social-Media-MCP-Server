@@ -97,3 +97,14 @@ The deployment files describe the current container-based setup; they do not gua
 - The worker claims one job per replica at a time so jobs are not left waiting in a publishing lease behind a long upload. Per-account hourly capacity counts published posts, in-flight reservations, and unresolved ambiguous outcomes, serialized by the account row lock.
 - Token refresh is serialized with a PostgreSQL account-row lock so rotating refresh tokens are not raced by worker replicas. Ambiguous refresh outcomes require account reconnection rather than blind repeated refresh calls.
 - This is **not exactly-once delivery**. Providers do not expose a common idempotency contract across all five adapters. Ambiguous outcomes are held for reconciliation rather than claiming a guarantee the platform APIs cannot provide.
+
+
+## Media staging and object-storage security
+
+- Media fetches use manual redirects and revalidate every redirect target. Ambient proxy variables are disabled.
+- Production downloads use a pinned-DNS transport: DNS answers are checked for globally routable addresses and the selected validated address is used for the connection, preventing a second resolver lookup at connect time.
+- Downloads have connect/read timeouts, a total wall-clock deadline, declared-length prechecks, and streamed byte counting. Temporary files are removed after errors and cancellation.
+- Images are decoded and identified by Pillow; declared MIME types must match detected content. Videos are inspected with FFprobe using a restricted protocol whitelist; detected container formats determine MIME and safe filename extensions. Source URL filenames and extensions are not trusted.
+- SHA-256 fingerprints prevent duplicate staged records and uploads. If the database write fails after an object upload, the uploaded object is deleted. S3 transfers use bounded multipart concurrency and SDK retries; abandoned multipart uploads can be aborted by the storage maintenance helper.
+- Production media URLs must use an HTTPS CDN/custom hostname. Do not expose bucket credentials or private object-store endpoint URLs. Keep the bucket private when using signed URLs and use the shortest practical expiry.
+- The reference-aware orphan cleanup helper removes only media older than the supplied retention cutoff that is not referenced by any queued post. Run `python scripts/cleanup_media.py` periodically with cron or the host's built-in scheduler. The default retention is 30 days (`MEDIA_ORPHAN_RETENTION_DAYS`, minimum 7 days); the same command aborts multipart uploads older than 24 hours.

@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     max_retries: int = Field(default=3, ge=0, le=10)
     publishing_stale_minutes: int = Field(default=45, ge=5, le=240)
     media_poll_timeout_seconds: int = Field(default=300, ge=10, le=1800)
+    media_orphan_retention_days: int = Field(default=30, ge=7, le=365)
 
     youtube_privacy_status: Literal["private", "unlisted", "public"] = "private"
     tiktok_privacy_level: Literal[
@@ -109,6 +110,25 @@ class Settings(BaseSettings):
             raise ValueError("OAuth issuer and JWKS URLs must be absolute HTTPS URLs")
         return value
 
+    @field_validator("s3_public_base_url")
+    @classmethod
+    def validate_s3_public_base_url(cls, value: str) -> str:
+        if not value:
+            return value
+        parsed = urlparse(value)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError(
+                "S3_PUBLIC_BASE_URL must be an absolute HTTPS CDN URL without credentials"
+            )
+        return value
+
     @field_validator("public_base_url")
     @classmethod
     def validate_public_base_url(cls, value: str) -> str:
@@ -138,6 +158,11 @@ class Settings(BaseSettings):
                 errors.append("COOKIE_SECURE must be true in production")
             if not self.public_base_url.startswith("https://"):
                 errors.append("PUBLIC_BASE_URL must use HTTPS in production")
+            if not self.s3_public_base_url:
+                errors.append(
+                    "S3_PUBLIC_BASE_URL must be configured in production to avoid "
+                    "exposing private object-store endpoints"
+                )
             if len(self.session_secret) < 32:
                 errors.append("SESSION_SECRET must contain at least 32 characters")
             if len(self.dashboard_admin_token) < 32:
@@ -154,6 +179,17 @@ class Settings(BaseSettings):
                 errors.append("OAUTH_AUDIENCE must be configured")
             if not self.allowed_owner_sub:
                 errors.append("ALLOWED_OWNER_SUB must be configured")
+            endpoint_host = (
+                urlparse(self.s3_endpoint_url).hostname if self.s3_endpoint_url else None
+            )
+            public_host = (
+                urlparse(self.s3_public_base_url).hostname if self.s3_public_base_url else None
+            )
+            if endpoint_host and public_host and endpoint_host.lower() == public_host.lower():
+                errors.append(
+                    "S3_PUBLIC_BASE_URL must use a CDN/custom hostname, "
+                    "not the private S3 endpoint"
+                )
             if errors:
                 raise ValueError("Invalid production security configuration: " + "; ".join(errors))
         elif self.auth_disabled and self.environment not in {"development", "test"}:
