@@ -110,10 +110,16 @@ class OAuthJWTVerifier:
         if not self.jwks_url:
             raise AuthError("OAUTH_JWKS_URL is not configured.")
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(self.jwks_url)
-            resp.raise_for_status()
-            jwks = resp.json()
+        try:
+            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False) as client:
+                resp = await client.get(self.jwks_url)
+                resp.raise_for_status()
+                jwks = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise AuthError("Unable to retrieve OAuth signing keys.") from exc
+
+        if not isinstance(jwks, dict) or not isinstance(jwks.get("keys"), list):
+            raise AuthError("OAuth signing-key response is invalid.")
 
         self._jwks_cache = jwks
         self._jwks_fetched_at = now
