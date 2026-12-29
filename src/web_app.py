@@ -45,8 +45,8 @@ from src.security import (
     verify_admin_token,
     verify_signed_payload,
 )
-from src.validators import validate_post_content
 from src.tenant import reset_authenticated_owner_sub, set_authenticated_owner_sub
+from src.validators import validate_post_content
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
