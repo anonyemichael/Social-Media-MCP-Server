@@ -264,6 +264,10 @@ async def ensure_fresh_token(
                 "OAuth token refresh outcome is uncertain; reconnect the social account."
             ) from exc
         raise
+    except PermanentPublishError as exc:
+        raise TokenRefreshError(
+            f"{account.platform.value} authorization was rejected; reconnect this social account."
+        ) from exc
     except (
         httpx.ReadTimeout,
         httpx.WriteTimeout,
