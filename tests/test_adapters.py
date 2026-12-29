@@ -534,3 +534,39 @@ async def test_tiktok_pull_from_url_requires_the_configured_verified_domain(
         )
         with pytest.raises(PermanentPublishError, match="verified domain"):
             await adapter.publish("tok", account, post, sample_video, fake_storage)
+
+
+@pytest.mark.asyncio
+async def test_youtube_resumable_upload_resumes_from_acknowledged_byte_range(
+    test_settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.adapters import youtube as youtube_module
+
+    monkeypatch.setattr(youtube_module, "UPLOAD_CHUNK_SIZE", 16)
+    adapter = YouTubeAdapter(test_settings)
+    upload_uri = "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=resumable"
+    file_bytes = b"abcdefghijklmnopqrstuvwxyz"
+    seen_ranges: list[str] = []
+
+    def capture_chunk(request: httpx.Request) -> httpx.Response:
+        seen_ranges.append(request.headers["content-range"])
+        if len(seen_ranges) == 1:
+            assert request.content == file_bytes[:16]
+            return httpx.Response(308, headers={"Range": "bytes=0-15"})
+        assert request.content == file_bytes[16:]
+        return httpx.Response(201, json={"id": "resumed_video_1"})
+
+    with respx.mock:
+        respx.put(upload_uri).mock(side_effect=capture_chunk)
+        async with adapter._client(timeout=180.0) as client:
+            response = await adapter._upload_resumable(
+                client,
+                upload_uri,
+                "access-token",
+                file_bytes,
+                "video/mp4",
+            )
+
+    assert seen_ranges == ["bytes 0-15/26", "bytes 16-25/26"]
+    assert response.json()["id"] == "resumed_video_1"
