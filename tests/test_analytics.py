@@ -1,6 +1,7 @@
 """Analytics persistence and reporting regression tests."""
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -96,7 +97,8 @@ async def test_tiktok_video_lookup_paginates_until_post_is_found(test_settings):
     seen = []
 
     def handler(request):
-        seen.append(request.url.params.get("cursor"))
+        body = json.loads(request.content.decode("utf-8"))
+        seen.append(body.get("cursor"))
         if len(seen) == 1:
             return httpx.Response(200, json={"error": {"code": "ok"}, "data": {
                 "videos": [{"id": "another-video", "view_count": 1}],
@@ -114,7 +116,7 @@ async def test_tiktok_video_lookup_paginates_until_post_is_found(test_settings):
     )
     assert result["status"] == "available"
     assert result["metrics"] == {"views": 99, "likes": 8, "comments": 3, "shares": 2}
-    assert seen == [None, "123"]
+    assert seen == [None, 123]
 
 
 async def test_provider_request_retries_rate_limit(monkeypatch):
