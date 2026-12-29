@@ -308,3 +308,39 @@ def test_ambiguous_publish_can_be_marked_published_after_verification(
         attempt = session.query(PublishAttempt).filter_by(queue_id=uuid.UUID(queue_id)).one()
         assert attempt.state == "published"
         assert attempt.platform_post_id == "tweet_123"
+
+def test_dashboard_can_cancel_pending_post_with_csrf(
+    seeded_accounts: dict[Platform, SocialAccount],
+) -> None:
+    account = seeded_accounts[Platform.X]
+    with get_session() as session:
+        post = PostQueue(
+            account_id=account.id,
+            platform=Platform.X.value,
+            caption="Cancel from dashboard",
+            scheduled_for_utc=utcnow() + timedelta(hours=1),
+            status=QueueStatus.PENDING_REVIEW,
+        )
+        session.add(post)
+        session.flush()
+        queue_id = str(post.id)
+
+    with TestClient(create_app()) as client:
+        login_csrf = _extract_login_csrf(client.get("/login").text)
+        client.post(
+            "/login",
+            data={"admin_token": "test-admin-secret-token", "csrf_token": login_csrf},
+        )
+        dashboard = client.get("/dashboard?status=pending_review")
+        csrf = _extract_csrf(dashboard.text)
+        response = client.post(
+            f"/dashboard/posts/{queue_id}/cancel",
+            data={"csrf_token": csrf},
+        )
+        assert response.status_code == 200
+        assert "cancelled" in response.text
+
+    with get_session() as session:
+        saved = session.get(PostQueue, uuid.UUID(queue_id))
+        assert saved is not None
+        assert saved.status == QueueStatus.CANCELLED
