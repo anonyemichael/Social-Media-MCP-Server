@@ -1,0 +1,35 @@
+name: Phase 11 Platform Compliance
+
+on:
+  push:
+    branches:
+      - phase-11/platform-compliance
+
+jobs:
+  compliance-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
+      - name: Install project and development dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run Ruff
+        run: ruff check src tests
+
+      - name: Run complete mocked test suite
+        run: pytest -v
+
+      - name: Verify PostgreSQL migration SQL
+        run: alembic -x url=postgresql+psycopg://user:pass@localhost:5432/social_mcp upgrade head --sql > /dev/null
