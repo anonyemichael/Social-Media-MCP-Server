@@ -174,6 +174,7 @@ def test_cleanup_removes_only_unreferenced_old_media(
         media = session.get(StagedMedia, media_id)
         assert media is not None
         media.created_at = utcnow() - timedelta(days=60)
+        session.flush()
         deleted = cleanup_orphaned_media(
             session, fake_storage, utcnow() - timedelta(days=30)
         )
