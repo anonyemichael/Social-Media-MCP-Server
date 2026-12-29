@@ -93,10 +93,10 @@ def raise_for_platform_response(
                     code = str(error.get("code", "")).strip().lower()
                     message_text = str(error.get("message", "")).strip()
                     if error and (
-                        code not in {"ok", "0", "200"}
-                        or (message_text and code not in {"ok", "0", "200"})
+                        code not in {"ok", "0"}
+                        or (message_text and code not in {"ok", "0"})
                     ):
-                        if code in {"invalid_token", "token_expired", "access_token_expired"}:
+                        if code in {"190", "invalid_token", "token_expired", "access_token_expired"}:
                             raise TokenRefreshError(
                                 f"{context} rejected the access token; "
                                 "reconnect the social account."
