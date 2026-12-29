@@ -26,7 +26,7 @@ TWEETS_URL = "https://api.x.com/2/tweets"
 MEDIA_INIT_URL = "https://api.x.com/2/media/upload/initialize"
 MEDIA_SIMPLE_UPLOAD_URL = "https://api.x.com/2/media/upload"
 MEDIA_UPLOAD_URL = "https://api.x.com/2/media/upload"
-CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB per segment (under X 5 MB chunk limit)
+CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB per segment (under X 8 MB chunk limit)
 
 
 class XTwitterAdapter(BaseSocialAdapter):
