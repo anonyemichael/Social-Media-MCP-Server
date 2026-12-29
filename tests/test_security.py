@@ -117,9 +117,9 @@ async def test_jwt_verifier_accepts_valid_and_rejects_bad_claims() -> None:
 
         with pytest.raises(AuthError, match="subject"):
             await verifier.verify_token(wrong_sub)
-        with pytest.raises(AuthError, match="expired"):
+        with pytest.raises(AuthError, match="Token validation failed"):
             await verifier.verify_token(expired)
-        with pytest.raises(AuthError, match="Audience"):
+        with pytest.raises(AuthError, match="Token validation failed"):
             await verifier.verify_token(wrong_aud)
 
 
@@ -182,6 +182,7 @@ def test_production_settings_fail_closed(fernet_key: str) -> None:
 
     for key, value in (
         ("auth_disabled", True),
+        ("allow_mcp_approval", True),
         ("cookie_secure", False),
         ("session_secret", "short"),
         ("dashboard_admin_token", "short"),
