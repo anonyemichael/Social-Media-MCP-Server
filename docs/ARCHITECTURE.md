@@ -55,7 +55,16 @@ Keep `DRY_RUN=true` during setup and testing. A dry run is a simulation, not pro
 
 The adapter registry in `src/adapters/__init__.py` maps each platform enum to its implementation: YouTube, TikTok, Instagram, X, and LinkedIn.
 
-Shared upload, polling, token-refresh, and error behavior belongs in `src/adapters/base.py`. Platform-specific endpoints and payloads belong in the corresponding adapter module.
+Shared upload, polling, token-refresh, and provider-error classification belongs in src/adapters/base.py. Platform-specific endpoints and payloads belong in the corresponding adapter module.
+
+### Platform integration requirements
+
+- TikTok Direct Post queries creator information before every post and respects the creator's current privacy options and maximum video duration. Direct Post requires the video.publish scope and an app audit before public visibility is available. File uploads follow TikTok's chunk protocol; URL transfers and photo posts require a verified HTTPS domain. The current queue schema supports one staged photo per post.
+- TikTok photo posts use PULL_FROM_URL only. Configure TIKTOK_VERIFIED_DOMAIN to the exact hostname verified in the TikTok Developer Portal before enabling this mode.
+- Instagram currently uses the Facebook Login / Instagram Graph API path and expects an eligible professional Instagram account linked to a Facebook Page. Instagram Login is a separate supported integration path and does not use the same OAuth scopes or host.
+- YouTube uploads default to private. The application does not make a made-for-kids declaration on behalf of the account owner.
+- X media publishing and LinkedIn REST Posts use user-authorized access tokens. LinkedIn organization publishing requires additional organization scopes and authorization checks not currently implemented.
+- LinkedIn's version header and Meta's Graph API version are configurable and should be kept current as upstream versions are released.
 
 ## Database and worker guarantees
 
