@@ -23,7 +23,8 @@ from src.db import (
     utcnow,
 )
 from src.security import SSRFBlockedError
-from src.storage import MediaError, S3R2Storage, StorageBackend, stage_media_from_url as _stage_media
+from src.storage import MediaError, S3R2Storage, StorageBackend
+from src.storage import stage_media_from_url as _stage_media
 from src.validators import validate_post_content
 
 mcp = MCPServer("social-media-mcp-queue")
