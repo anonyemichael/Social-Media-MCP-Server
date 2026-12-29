@@ -114,8 +114,8 @@ def raise_for_platform_response(
                             )
                         if code == "unaudited_client_can_only_post_to_private_accounts":
                             raise PermanentPublishError(
-                                "TikTok currently restricts this app's Direct Posts to private "
-                                "visibility until its Content Posting API audit is passed."
+                                "TikTok currently restricts this app's Direct Posts to restricted "
+                                "private visibility until its Content Posting API audit is passed."
                             )
                         if code == "privacy_level_option_mismatch":
                             raise PermanentPublishError(
@@ -154,9 +154,9 @@ def raise_for_platform_response(
         )
     if resp.status_code == 403:
         raise PermanentPublishError(
-            f"{context} was denied by the platform. Check that the app has the required "
-            "API product, approved scopes, and account permissions. Reconnect only after "
-            "the required access has been configured."
+            f"{context} was denied by the platform (HTTP 403). Check that the app has "
+            "the required API product, approved scopes, and account permissions. "
+            "Reconnect only after the required access has been configured."
         )
     message = f"{context} failed (HTTP {resp.status_code})."
     if ambiguous_on_server_error and (resp.status_code == 408 or resp.status_code >= 500):
