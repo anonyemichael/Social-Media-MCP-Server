@@ -36,7 +36,6 @@ from src.db import (
     utcnow,
 )
 from src.mcp_server import mcp
-from src.tenant import reset_authenticated_owner_sub, set_authenticated_owner_sub
 from src.observability import RequestTimer, configure_logging, new_request_id, request_id_var
 from src.security import (
     AuthError,
