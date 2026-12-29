@@ -25,7 +25,7 @@ from src.adapters.tiktok import TikTokAdapter
 from src.adapters.x_twitter import XTwitterAdapter
 from src.adapters.youtube import YouTubeAdapter
 from src.config import Settings
-from src.db import Platform, PostQueue, QueueStatus, SocialAccount, StagedMedia, utcnow
+from src.db import MediaType, Platform, PostQueue, QueueStatus, SocialAccount, StagedMedia, get_session, utcnow
 from tests.conftest import FakeStorage
 
 
@@ -303,7 +303,6 @@ def test_provider_json_errors_are_classified_without_leaking_messages() -> None:
 async def test_tiktok_photo_direct_post_uses_verified_domain_and_creator_options(
     test_settings: Settings,
     seeded_accounts: dict[Platform, SocialAccount],
-    sample_image: StagedMedia,
     fake_storage: FakeStorage,
 ) -> None:
     settings = test_settings.model_copy(
@@ -313,9 +312,23 @@ async def test_tiktok_photo_direct_post_uses_verified_domain_and_creator_options
             "tiktok_privacy_level": "SELF_ONLY",
         }
     )
-    sample_image.mime_type = "image/jpeg"
+    photo_key = "staged/image/sample.jpg"
+    photo_url = fake_storage.upload_bytes(photo_key, b"fake-jpeg-bytes", "image/jpeg")
+    with get_session() as session:
+        photo_media = StagedMedia(
+            r2_key=photo_key,
+            public_url=photo_url,
+            media_type=MediaType.IMAGE,
+            mime_type="image/jpeg",
+            file_size_bytes=15,
+            duration_seconds=None,
+            width=1080,
+            height=1080,
+        )
+        session.add(photo_media)
+        session.flush()
     account = seeded_accounts[Platform.TIKTOK]
-    post = _make_post(account, sample_image, caption="Photo from the campaign")
+    post = _make_post(account, photo_media, caption="Photo from the campaign")
     adapter = TikTokAdapter(settings)
     init_payload: dict[str, object] = {}
 
@@ -353,7 +366,7 @@ async def test_tiktok_photo_direct_post_uses_verified_domain_and_creator_options
                 },
             )
         )
-        result = await adapter.publish("tok", account, post, sample_image, fake_storage)
+        result = await adapter.publish("tok", account, post, photo_media, fake_storage)
 
     assert result.platform_post_id == "photo_123"
     assert result.published_url == (
@@ -362,7 +375,7 @@ async def test_tiktok_photo_direct_post_uses_verified_domain_and_creator_options
     assert init_payload["post_mode"] == "DIRECT_POST"
     assert init_payload["media_type"] == "PHOTO"
     assert init_payload["source_info"]["photo_images"] == [
-        "https://cdn.example.com/staged/image/sample.png"
+        "https://cdn.example.com/staged/image/sample.jpg"
     ]
 
 
