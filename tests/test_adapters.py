@@ -453,3 +453,69 @@ async def test_tiktok_oauth_requests_only_basic_profile_fields(
 def test_unauthorized_platform_response_requires_reconnection() -> None:
     with pytest.raises(TokenRefreshError, match="reconnect"):
         raise_for_platform_response(httpx.Response(401), "X user lookup")
+
+
+@pytest.mark.asyncio
+async def test_tiktok_draft_inbox_status_is_not_reported_as_published(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    sample_video: StagedMedia,
+    fake_storage: FakeStorage,
+) -> None:
+    account = seeded_accounts[Platform.TIKTOK]
+    post = _make_post(account, sample_video)
+    adapter = TikTokAdapter(test_settings)
+
+    with respx.mock:
+        respx.post("https://open.tiktokapis.com/v2/post/publish/creator_info/query/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": {"privacy_level_options": ["SELF_ONLY"]}, "error": {"code": "ok"}},
+            )
+        )
+        respx.post("https://open.tiktokapis.com/v2/post/publish/video/init/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "publish_id": "draft_pub_1",
+                        "upload_url": "https://open-upload.tiktokapis.com/video/draft",
+                    },
+                    "error": {"code": "ok"},
+                },
+            )
+        )
+        respx.put("https://open-upload.tiktokapis.com/video/draft").mock(
+            return_value=httpx.Response(201)
+        )
+        respx.post("https://open.tiktokapis.com/v2/post/publish/status/fetch/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": {"status": "SEND_TO_USER_INBOX"}},
+            )
+        )
+        with pytest.raises(PermanentPublishError, match="SEND_TO_USER_INBOX"):
+            await adapter.publish("tok", account, post, sample_video, fake_storage)
+
+
+@pytest.mark.asyncio
+async def test_tiktok_pull_from_url_requires_the_configured_verified_domain(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    sample_video: StagedMedia,
+    fake_storage: FakeStorage,
+) -> None:
+    settings = test_settings.model_copy(update={"tiktok_upload_mode": "PULL_FROM_URL"})
+    account = seeded_accounts[Platform.TIKTOK]
+    post = _make_post(account, sample_video)
+    adapter = TikTokAdapter(settings)
+
+    with respx.mock:
+        respx.post("https://open.tiktokapis.com/v2/post/publish/creator_info/query/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": {"privacy_level_options": ["SELF_ONLY"]}, "error": {"code": "ok"}},
+            )
+        )
+        with pytest.raises(PermanentPublishError, match="verified domain"):
+            await adapter.publish("tok", account, post, sample_video, fake_storage)
