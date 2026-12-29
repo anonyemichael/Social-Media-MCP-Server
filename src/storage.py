@@ -267,7 +267,7 @@ def _inspect_image(file_path: Path, declared_mime: str) -> MediaMetadata:
         with Image.open(file_path) as img:
             width, height = img.size
             fmt = (img.format or "").lower()
-    except (UnidentifiedImageError, OSError) as exc:
+    except (UnidentifiedImageError, Image.DecompressionBombError, OSError) as exc:
         raise MediaInspectionError(f"Invalid or corrupted image file: {exc}") from exc
 
     mime_map = {
@@ -314,7 +314,10 @@ def _inspect_video(file_path: Path, declared_mime: str) -> MediaMetadata:
         "file,pipe",
         str(file_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise MediaInspectionError("ffprobe could not inspect the supplied video safely.") from exc
     if proc.returncode != 0:
         raise MediaInspectionError(f"ffprobe failed: {proc.stderr.strip() or 'unknown error'}")
 
@@ -328,11 +331,14 @@ def _inspect_video(file_path: Path, declared_mime: str) -> MediaMetadata:
     if not video_stream:
         raise MediaInspectionError("No video stream found in uploaded file.")
 
-    width = int(video_stream["width"]) if video_stream.get("width") is not None else None
-    height = int(video_stream["height"]) if video_stream.get("height") is not None else None
-    fmt_info = data.get("format", {})
-    raw_duration = fmt_info.get("duration") or video_stream.get("duration")
-    duration = float(raw_duration) if raw_duration is not None else None
+    try:
+        width = int(video_stream["width"]) if video_stream.get("width") is not None else None
+        height = int(video_stream["height"]) if video_stream.get("height") is not None else None
+        fmt_info = data.get("format", {})
+        raw_duration = fmt_info.get("duration") or video_stream.get("duration")
+        duration = float(raw_duration) if raw_duration is not None else None
+    except (KeyError, TypeError, ValueError) as exc:
+        raise MediaInspectionError("ffprobe returned invalid media metadata.") from exc
 
     format_names = set(str(fmt_info.get("format_name", "")).lower().split(","))
     if format_names.intersection({"mp4", "m4a", "3gp", "3g2", "mj2"}):
