@@ -172,12 +172,16 @@ def create_app() -> FastAPI:
         response.headers.setdefault("X-Content-Type-Options", "nosniff")
         response.headers.setdefault("X-Frame-Options", "DENY")
         response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        response.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+        )
         if request.url.scheme == "https" or settings.environment == "production":
             response.headers.setdefault(
                 "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
             )
-        if request.url.path in {"/login", "/dashboard"} or request.url.path.startswith("/dashboard/"):
+        if request.url.path in {"/login", "/dashboard"} or request.url.path.startswith(
+            "/dashboard/"
+        ):
             response.headers.setdefault("Cache-Control", "no-store")
         return response
 
@@ -657,7 +661,9 @@ def create_app() -> FastAPI:
             logger.warning(
                 "OAuth callback failed for %s (%s)", plat.value, type(exc).__name__
             )
-            resp = RedirectResponse(url=f"/dashboard?error={plat.value}_oauth_failed", status_code=303)
+            resp = RedirectResponse(
+                url=f"/dashboard?error={plat.value}_oauth_failed", status_code=303
+            )
             resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
             return resp
 
