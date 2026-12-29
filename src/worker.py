@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import os
 import random
 import signal
-import os
 import socket
 import uuid
 from datetime import timedelta
@@ -36,9 +36,9 @@ from src.db import (
     log_audit,
     utcnow,
 )
+from src.observability import configure_logging, job_id_var
 from src.security import TokenCipher
 from src.storage import S3R2Storage, StorageBackend
-from src.observability import configure_logging, job_id_var
 
 logger = logging.getLogger("social_mcp.worker")
 _WORKER_ID = f"{socket.gethostname()}:{os.getpid()}"
