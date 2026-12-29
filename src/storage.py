@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
 import mimetypes
 import shutil
@@ -22,6 +24,7 @@ from sqlalchemy.orm import Session
 from src.config import Settings
 from src.db import MediaType, StagedMedia
 from src.security import SSRFBlockedError, validate_external_url
+from src.media_security import PinnedDNSAsyncTransport
 
 
 class MediaError(Exception):
@@ -63,7 +66,7 @@ class S3R2Storage:
         self.default_ttl = settings.s3_presigned_url_ttl_seconds
         client_kwargs: dict[str, object] = {
             "region_name": settings.s3_region or "auto",
-            "config": BotoConfig(signature_version="s3v4"),
+            "config": BotoConfig(signature_version="s3v4", retries={"mode": "standard", "total_max_attempts": 5}, connect_timeout=10, read_timeout=60),
         }
         if settings.s3_endpoint_url:
             client_kwargs["endpoint_url"] = settings.s3_endpoint_url
@@ -141,7 +144,7 @@ async def download_media_safely(
         timeout=httpx.Timeout(timeout_seconds),
         follow_redirects=False,
         trust_env=False,
-        transport=transport,
+        transport=transport or PinnedDNSAsyncTransport(),
     ) as client:
         for _ in range(max_redirects + 1):
             validate_external_url(current_url, resolve_dns=resolve_dns)
@@ -208,7 +211,14 @@ def _inspect_image(file_path: Path, declared_mime: str) -> MediaMetadata:
         "gif": "image/gif",
         "webp": "image/webp",
     }
-    mime_type = mime_map.get(fmt) or declared_mime or "image/jpeg"
+    mime_type = mime_map.get(fmt)
+    if mime_type is None:
+        raise MediaInspectionError("Unsupported image format.")
+    declared = declared_mime.split(";", 1)[0].strip().lower()
+    if declared and declared not in {"application/octet-stream", "binary/octet-stream", mime_type}:
+        raise MediaInspectionError(
+            f"Declared image MIME type {declared!r} does not match detected content {mime_type!r}."
+        )
     return MediaMetadata(
         media_type=MediaType.IMAGE,
         mime_type=mime_type,
@@ -234,6 +244,8 @@ def _inspect_video(file_path: Path, declared_mime: str) -> MediaMetadata:
         "json",
         "-show_format",
         "-show_streams",
+        "-protocol_whitelist",
+        "file,pipe",
         str(file_path),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
@@ -256,7 +268,22 @@ def _inspect_video(file_path: Path, declared_mime: str) -> MediaMetadata:
     raw_duration = fmt_info.get("duration") or video_stream.get("duration")
     duration = float(raw_duration) if raw_duration is not None else None
 
-    mime_type = declared_mime if declared_mime.startswith("video/") else "video/mp4"
+    format_names = set(str(fmt_info.get("format_name", "")).lower().split(","))
+    if format_names.intersection({"mp4", "m4a", "3gp", "3g2", "mj2"}):
+        mime_type = "video/mp4"
+    elif format_names.intersection({"mov", "qt"}):
+        mime_type = "video/quicktime"
+    elif format_names.intersection({"webm", "matroska"}):
+        mime_type = "video/webm"
+    elif format_names.intersection({"mpeg", "mpegts"}):
+        mime_type = "video/mpeg"
+    else:
+        raise MediaInspectionError("Unsupported or unrecognized video container format.")
+    declared = declared_mime.split(";", 1)[0].strip().lower()
+    if declared.startswith("video/") and declared not in {mime_type, "video/x-m4v"}:
+        raise MediaInspectionError(
+            f"Declared video MIME type {declared!r} does not match detected content {mime_type!r}."
+        )
     return MediaMetadata(
         media_type=MediaType.VIDEO,
         mime_type=mime_type,
