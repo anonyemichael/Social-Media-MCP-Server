@@ -13,7 +13,8 @@ It combines an MCP server, a FastAPI application, a review dashboard, PostgreSQL
 - Validates drafts against platform-specific text and media requirements.
 - Places drafts in a human review queue before publishing.
 - Schedules approved posts for the publishing worker.
-- Tracks publishing status, retries, token health, and audit events.\n- Uses capped jittered retries and puts ambiguous crash outcomes into a manual reconciliation state to reduce duplicate publishing.
+- Tracks publishing status, retries, token health, and audit events.
+- Uses capped jittered retries and puts ambiguous crash outcomes into a manual reconciliation state to reduce duplicate publishing.
 - Exposes tools to compatible AI clients through MCP Streamable HTTP.
 
 ## Supported platforms
@@ -177,6 +178,9 @@ Tool names and argument schemas are defined in `src/mcp_server.py`. Use the tool
 - `COOKIE_SECURE=true`: use secure dashboard cookies behind HTTPS.
 - `YOUTUBE_PRIVACY_STATUS=private`: conservative YouTube default.
 - `TIKTOK_PRIVACY_LEVEL=SELF_ONLY`: conservative TikTok default.
+- `TIKTOK_UPLOAD_MODE=FILE_UPLOAD`: default transfer method; TikTok photo posts and URL-based video transfers require `PULL_FROM_URL` plus an app-verified `TIKTOK_VERIFIED_DOMAIN`.
+- TikTok Direct Post must query creator settings for each post. Until the app passes TikTok's Content Posting API audit, direct posts are restricted to private visibility.
+- `LINKEDIN_API_VERSION` and `META_GRAPH_API_VERSION`: pin the versioned APIs used by LinkedIn and Meta; update them as upstream releases evolve.
 - `ALLOW_MCP_APPROVAL`: controls whether MCP clients may approve queued posts directly.
 
 Review `.env.example` for the complete list of supported settings. Do not switch to live publishing until OAuth, media storage, review controls, and a controlled test post have all been verified.
