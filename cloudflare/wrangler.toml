@@ -17,7 +17,7 @@ id = "REPLACE_WITH_HYPERDRIVE_CONFIG_ID"
 
 [[r2_buckets]]
 binding = "MEDIA_BUCKET"
-bucket_name = "social-media-mcp-media"
+bucket_name = "social-media-mcp"
 
 [[queues.producers]]
 binding = "PUBLISH_QUEUE"
@@ -67,7 +67,7 @@ id = "REPLACE_WITH_PREVIEW_HYPERDRIVE_CONFIG_ID"
 
 [[env.preview.r2_buckets]]
 binding = "MEDIA_BUCKET"
-bucket_name = "social-media-mcp-media-preview"
+bucket_name = "social-media-mcp"
 
 [[env.preview.queues.producers]]
 binding = "PUBLISH_QUEUE"
@@ -91,6 +91,8 @@ crons = ["* * * * *", "0 3 * * *"]
 
 [env.preview.vars]
 ENVIRONMENT = "staging"
+PUBLIC_DOMAIN = "social-media-mcp-server-preview.anonyemichael6.workers.dev"
+PUBLIC_BASE_URL = "https://social-media-mcp-server-preview.anonyemichael6.workers.dev"
 EXECUTION_MODE = "cloudflare_queues"
 DB_USE_NULL_POOL = "true"
 COOKIE_SECURE = "true"
