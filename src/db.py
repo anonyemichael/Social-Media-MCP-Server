@@ -76,6 +76,7 @@ class QueueStatus(StrEnum):
     PUBLISHED = "published"
     SIMULATED = "simulated"
     FAILED = "failed"
+    RECONCILIATION_REQUIRED = "reconciliation_required"
 
 
 class AuditActor(StrEnum):
