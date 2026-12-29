@@ -209,6 +209,10 @@ def test_ambiguous_publish_requires_platform_check_before_retry(
         )
         session.add(post)
         session.flush()
+        session.add(PublishAttempt(
+            queue_id=post.id, attempt_number=1, idempotency_key="c" * 64,
+            state="ambiguous", started_at=utcnow(), finished_at=utcnow(),
+        ))
         queue_uuid = post.id
         queue_id = str(queue_uuid)
 
@@ -239,8 +243,10 @@ def test_ambiguous_publish_requires_platform_check_before_retry(
 
     with get_session() as session:
         saved = session.get(PostQueue, uuid.UUID(queue_id))
+        attempt = session.query(PublishAttempt).filter_by(queue_id=uuid.UUID(queue_id)).one()
         assert saved is not None
         assert saved.status == QueueStatus.APPROVED
+        assert attempt.state == "reconciled_absent"
 
 
 def test_ambiguous_publish_can_be_marked_published_after_verification(
@@ -258,6 +264,10 @@ def test_ambiguous_publish_can_be_marked_published_after_verification(
         )
         session.add(post)
         session.flush()
+        session.add(PublishAttempt(
+            queue_id=post.id, attempt_number=1, idempotency_key="d" * 64,
+            state="ambiguous", started_at=utcnow(), finished_at=utcnow(),
+        ))
         queue_id = str(post.id)
 
     app = create_app()

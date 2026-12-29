@@ -25,6 +25,7 @@ from src.db import (
     AuditLog,
     Platform,
     PostQueue,
+    PublishAttempt,
     QueueStatus,
     SocialAccount,
     ensure_utc,
@@ -490,6 +491,16 @@ def create_app() -> FastAPI:
                     detail="Only failed or reconciled posts can be retried.",
                 )
             reconciled = post.status == QueueStatus.RECONCILIATION_REQUIRED
+            if reconciled:
+                unresolved_attempts = session.execute(
+                    select(PublishAttempt).where(
+                        PublishAttempt.queue_id == post.id,
+                        PublishAttempt.state == "ambiguous",
+                    )
+                ).scalars().all()
+                for attempt in unresolved_attempts:
+                    attempt.state = "reconciled_absent"
+                    attempt.error_message = "Administrator verified no public post exists."
             post.status = QueueStatus.APPROVED
             post.retry_count = 0
             post.error_message = None

@@ -108,7 +108,7 @@ The key is an internal idempotency/correlation identifier; it is **not** sent as
 an idempotency header to providers that do not document support for one.
 
 Attempt states are `started`, `retryable`, `permanent_failure`, `ambiguous`,
-`published`, and `simulated`. A stale `started` attempt is converted to
+`reconciled_absent`, `published`, and `simulated`. A stale `started` attempt is converted to
 `ambiguous` during stale-job recovery. A second invocation refuses to submit
 while an earlier attempt remains `started`. A successful provider response and
 the queue's published state are committed in the same database transaction.
