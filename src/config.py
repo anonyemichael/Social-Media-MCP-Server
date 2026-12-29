@@ -49,6 +49,11 @@ class Settings(BaseSettings):
     max_media_bytes: int = Field(default=262_144_000, ge=1024)
 
     worker_poll_seconds: int = Field(default=15, ge=1, le=300)
+    worker_concurrency: int = Field(default=4, ge=1, le=32)
+    db_pool_size: int = Field(default=5, ge=1, le=50)
+    db_max_overflow: int = Field(default=5, ge=0, le=100)
+    db_pool_timeout_seconds: int = Field(default=30, ge=1, le=300)
+    db_pool_recycle_seconds: int = Field(default=1800, ge=60, le=86400)
     max_posts_per_hour: int = Field(default=10, ge=1, le=1000)
     max_retries: int = Field(default=3, ge=0, le=10)
     publishing_stale_minutes: int = Field(default=45, ge=5, le=240)

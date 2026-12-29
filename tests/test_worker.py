@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import uuid
+
 from datetime import timedelta
 
 import httpx
@@ -264,3 +267,35 @@ async def test_rejected_refresh_token_deactivates_account_until_reconnected(
         assert saved_post is not None and saved_post.status == QueueStatus.FAILED
         assert saved_account is not None and saved_account.is_active is False
         assert "reconnect" in (saved_post.error_message or "").lower()
+
+
+@pytest.mark.asyncio
+async def test_run_tick_processes_a_bounded_batch_concurrently(
+    test_settings: Settings,
+    fake_storage: FakeStorage,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import src.worker as worker
+
+    settings = test_settings.model_copy(update={"worker_concurrency": 3})
+    claimed = [uuid.uuid4() for _ in range(3)]
+    monkeypatch.setattr(worker, "recover_stale_publishing", lambda _settings: 0)
+    monkeypatch.setattr(
+        worker, "claim_due_posts",
+        lambda batch_size: claimed if batch_size == 3 else [],
+    )
+    active = 0
+    peak = 0
+
+    async def fake_process(**_kwargs: object) -> QueueStatus:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0.01)
+        active -= 1
+        return QueueStatus.SIMULATED
+
+    monkeypatch.setattr(worker, "process_claimed_post", fake_process)
+    processed = await worker.run_tick(settings, fake_storage)
+    assert processed == 3
+    assert peak == 3

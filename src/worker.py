@@ -99,36 +99,49 @@ def claim_due_posts(batch_size: int = 1) -> list[uuid.UUID]:
     claimed_ids: list[uuid.UUID] = []
     with get_session() as session:
         dialect = session.get_bind().dialect.name
-        stmt = (
-            select(PostQueue)
-            .where(
-                PostQueue.status == QueueStatus.APPROVED,
-                PostQueue.scheduled_for_utc <= now,
-            )
-            .order_by(PostQueue.scheduled_for_utc.asc())
-            .limit(batch_size)
-        )
         if dialect == "postgresql":
-            stmt = stmt.with_for_update(skip_locked=True)
-
-        candidates = session.execute(stmt).scalars().all()
-        for post in candidates:
-            if dialect == "postgresql":
-                post.status = QueueStatus.PUBLISHING
-                post.updated_at = now
-                claimed_ids.append(post.id)
-            else:
-                # Guarded atomic update fallback for SQLite unit tests
+            # Claim a bounded batch in one statement; locks release when this commits.
+            due_ids = (
+                select(PostQueue.id)
+                .where(
+                    PostQueue.status == QueueStatus.APPROVED,
+                    PostQueue.scheduled_for_utc <= now,
+                )
+                .order_by(PostQueue.scheduled_for_utc.asc(), PostQueue.id.asc())
+                .limit(batch_size)
+                .with_for_update(skip_locked=True)
+                .cte("due_post_ids")
+            )
+            claim_stmt = (
+                update(PostQueue)
+                .where(PostQueue.id.in_(select(due_ids.c.id)))
+                .values(status=QueueStatus.PUBLISHING, updated_at=now)
+                .returning(PostQueue.id)
+            )
+            claimed_ids.extend(session.execute(claim_stmt).scalars().all())
+        else:
+            # Guarded atomic update fallback for SQLite unit tests.
+            stmt = (
+                select(PostQueue.id)
+                .where(
+                    PostQueue.status == QueueStatus.APPROVED,
+                    PostQueue.scheduled_for_utc <= now,
+                )
+                .order_by(PostQueue.scheduled_for_utc.asc(), PostQueue.id.asc())
+                .limit(batch_size)
+            )
+            candidate_ids = session.execute(stmt).scalars().all()
+            for candidate_id in candidate_ids:
                 res = session.execute(
                     update(PostQueue)
                     .where(
-                        PostQueue.id == post.id,
+                        PostQueue.id == candidate_id,
                         PostQueue.status == QueueStatus.APPROVED,
                     )
                     .values(status=QueueStatus.PUBLISHING, updated_at=now)
                 )
                 if res.rowcount == 1:
-                    claimed_ids.append(post.id)
+                    claimed_ids.append(candidate_id)
     return claimed_ids
 
 
@@ -424,15 +437,21 @@ async def run_tick(
 ) -> int:
     """Execute one polling cycle: recover stale locks, claim due posts, process each."""
     recover_stale_publishing(settings)
-    claimed = claim_due_posts()
-    for post_id in claimed:
-        await process_claimed_post(
-            post_id=post_id,
-            settings=settings,
-            storage=storage,
-            cipher=cipher,
-            transport=transport,
+    claimed = claim_due_posts(batch_size=settings.worker_concurrency)
+    if not claimed:
+        return 0
+    await asyncio.gather(
+        *(
+            process_claimed_post(
+                post_id=post_id,
+                settings=settings,
+                storage=storage,
+                cipher=cipher,
+                transport=transport,
+            )
+            for post_id in claimed
         )
+    )
     return len(claimed)
 
 

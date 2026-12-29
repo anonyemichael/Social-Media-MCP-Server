@@ -141,6 +141,8 @@ class PostQueue(Base):
     __tablename__ = "post_queue"
     __table_args__ = (
         Index("ix_post_queue_status_scheduled", "status", "scheduled_for_utc"),
+        Index("ix_post_queue_account_status_published", "account_id", "status", "published_at"),
+        Index("ix_post_queue_account_status_updated_id", "account_id", "status", "updated_at", "id"),
     )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
@@ -160,7 +162,6 @@ class PostQueue(Base):
         Enum(QueueStatus, name="queue_status_enum", native_enum=False, length=32),
         nullable=False,
         default=QueueStatus.PENDING_REVIEW,
-        index=True,
     )
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     platform_post_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
@@ -217,21 +218,50 @@ _engine: Engine | None = None
 _session_factory: sessionmaker[Session] | None = None
 
 
-def create_db_engine(database_url: str) -> Engine:
+def create_db_engine(
+    database_url: str,
+    *,
+    pool_size: int = 5,
+    max_overflow: int = 5,
+    pool_timeout: int = 30,
+    pool_recycle: int = 1800,
+) -> Engine:
+    """Create an engine with bounded production pooling and SQLite-safe defaults."""
     connect_args: dict[str, Any] = {}
+    engine_options: dict[str, Any] = {
+        "pool_pre_ping": not database_url.startswith("sqlite"),
+        "connect_args": connect_args,
+    }
     if database_url.startswith("sqlite"):
         connect_args["check_same_thread"] = False
-    return create_engine(
-        database_url,
-        pool_pre_ping=not database_url.startswith("sqlite"),
-        connect_args=connect_args,
-    )
+    else:
+        engine_options.update(
+            pool_size=pool_size,
+            max_overflow=max_overflow,
+            pool_timeout=pool_timeout,
+            pool_recycle=pool_recycle,
+            pool_use_lifo=True,
+        )
+    return create_engine(database_url, **engine_options)
 
 
-def configure_database(database_url: str) -> sessionmaker[Session]:
+def configure_database(
+    database_url: str,
+    *,
+    pool_size: int = 5,
+    max_overflow: int = 5,
+    pool_timeout: int = 30,
+    pool_recycle: int = 1800,
+) -> sessionmaker[Session]:
     """Initialize global engine and session factory (used at startup and in tests)."""
     global _engine, _session_factory
-    _engine = create_db_engine(database_url)
+    _engine = create_db_engine(
+        database_url,
+        pool_size=pool_size,
+        max_overflow=max_overflow,
+        pool_timeout=pool_timeout,
+        pool_recycle=pool_recycle,
+    )
     _session_factory = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False)
     return _session_factory
 
@@ -241,7 +271,14 @@ def get_engine() -> Engine:
     if _engine is None:
         from src.config import get_settings
 
-        configure_database(get_settings().database_url)
+        settings = get_settings()
+        configure_database(
+            settings.database_url,
+            pool_size=settings.db_pool_size,
+            max_overflow=settings.db_max_overflow,
+            pool_timeout=settings.db_pool_timeout_seconds,
+            pool_recycle=settings.db_pool_recycle_seconds,
+        )
     assert _engine is not None
     return _engine
 

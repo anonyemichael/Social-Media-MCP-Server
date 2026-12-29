@@ -51,4 +51,11 @@
     <div class="card muted">No posts in <strong>{{ active_status }}</strong>.</div>
   {% endfor %}
 </section>
+{% if has_previous or has_next %}
+<nav class="tabs" aria-label="Queue pagination">
+  {% if has_previous %}<a class="tab" href="/dashboard?status={{ active_status }}&page={{ page - 1 }}">← Newer</a>{% endif %}
+  <span class="tab active" aria-current="page">Page {{ page }}</span>
+  {% if has_next %}<a class="tab" href="/dashboard?status={{ active_status }}&page={{ page + 1 }}">Older →</a>{% endif %}
+</nav>
+{% endif %}
 {% endblock %}

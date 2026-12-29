@@ -339,6 +339,7 @@ def create_app() -> FastAPI:
         status: str = Query(default="pending_review"),
         connected: str | None = Query(default=None),
         error: str | None = Query(default=None),
+        page: int = Query(default=1, ge=1, le=10000),
         admin: dict[str, Any] = Depends(require_admin),
     ) -> Response:
         current_settings = get_settings()
@@ -360,12 +361,15 @@ def create_app() -> FastAPI:
                     select(PostQueue)
                     .options(selectinload(PostQueue.account), selectinload(PostQueue.media))
                     .where(PostQueue.status == active_status)
-                    .order_by(PostQueue.scheduled_for_utc.asc())
-                    .limit(100)
+                    .order_by(PostQueue.scheduled_for_utc.asc(), PostQueue.id.asc())
+                    .offset((page - 1) * 50)
+                    .limit(51)
                 )
                 .scalars()
                 .all()
             )
+            has_next = len(posts) > 50
+            posts = posts[:50]
             account_cards = [
                 {
                     "id": str(a.id),
@@ -387,6 +391,9 @@ def create_app() -> FastAPI:
                 "platforms": [p.value for p in Platform],
                 "accounts": account_cards,
                 "posts": post_cards,
+                "page": page,
+                "has_previous": page > 1,
+                "has_next": has_next,
                 "csrf_token": admin["csrf"],
                 "dry_run": current_settings.dry_run,
                 "connected_msg": connected,
