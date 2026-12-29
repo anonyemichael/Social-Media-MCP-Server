@@ -10,9 +10,9 @@ from src.adapters.base import (
     AccountAuthResult,
     BaseSocialAdapter,
     PermanentPublishError,
+    PublishOutcomeUnknown,
     PublishResult,
     RefreshedTokens,
-    TokenRefreshError,
     poll_until_ready,
     raise_for_platform_response,
 )
@@ -96,10 +96,7 @@ class XTwitterAdapter(BaseSocialAdapter):
                     "client_id": self.settings.x_client_id,
                 },
             )
-            if resp.status_code >= 400:
-                raise TokenRefreshError(
-                    f"X token refresh failed (HTTP {resp.status_code}): {resp.text[:300]}"
-                )
+            raise_for_platform_response(resp, "X token refresh")
             data = resp.json()
         expires_at = utcnow() + timedelta(seconds=int(data.get("expires_in", 7200)))
         return RefreshedTokens(
@@ -217,12 +214,12 @@ class XTwitterAdapter(BaseSocialAdapter):
                 },
                 json=tweet_payload,
             )
-            raise_for_platform_response(resp, "X create tweet")
+            raise_for_platform_response(resp, "X create tweet", ambiguous_on_server_error=True)
             data = resp.json()
 
         tweet_id = str(data.get("data", {}).get("id", ""))
         if not tweet_id:
-            raise PermanentPublishError(f"X tweet response missing id: {data}")
+            raise PublishOutcomeUnknown("X may have created the post but returned no tweet ID.")
         handle_clean = account.handle.lstrip("@")
         return PublishResult(
             platform_post_id=tweet_id,

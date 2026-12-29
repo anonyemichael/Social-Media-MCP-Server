@@ -68,3 +68,14 @@ Network uploads and long-running platform polling should happen outside database
 The current Docker Compose setup runs PostgreSQL, a migration process, the FastAPI/MCP application, the publisher worker, and Caddy. See [Deployment Guide](DEPLOYMENT.md).
 
 The deployment files describe the current container-based setup; they do not guarantee that a particular hosting provider's free tier can run the API and long-lived worker reliably.
+
+
+## Publishing recovery and delivery semantics
+
+- PostgreSQL workers claim due jobs in short transactions with `FOR UPDATE SKIP LOCKED`; the claim is committed before platform network calls begin.
+- Stale `publishing` rows are locked with `SKIP LOCKED` during recovery so concurrent worker replicas cannot recover the same row twice.
+- A stale publishing row is moved to `reconciliation_required`, not automatically re-queued. A worker can lose its connection after a platform accepts a post but before the database records the result; automatic retry in that window can create a duplicate.
+- An administrator must reconcile an ambiguous outcome in the dashboard: record the platform post ID (and optional HTTPS URL) if it exists, or explicitly confirm that no post exists before retrying. Both actions are recorded in the audit log.
+- Safe connection-establishment failures and transient HTTP responses use capped exponential backoff with jitter. HTTP `Retry-After` is honored for numeric and HTTP-date values, capped at one hour. Read/write timeouts, transport failures after a connection is established, and ambiguous server failures on final publish calls move to reconciliation instead of being retried.
+- The worker claims one job per replica at a time so jobs are not left waiting in a publishing lease behind a long upload. Per-account hourly capacity counts published posts, in-flight reservations, and unresolved ambiguous outcomes, serialized by the account row lock.
+- Token refresh is serialized with a PostgreSQL account-row lock so rotating refresh tokens are not raced by worker replicas. Ambiguous refresh outcomes require account reconnection rather than blind repeated refresh calls.\n- This is **not exactly-once delivery**. Providers do not expose a common idempotency contract across all five adapters. Ambiguous outcomes are held for reconciliation rather than claiming a guarantee the platform APIs cannot provide.

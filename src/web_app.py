@@ -465,6 +465,7 @@ def create_app() -> FastAPI:
         request: Request,
         queue_id: str,
         csrf_token: str = Form(...),
+        confirm_not_published: bool = Form(default=False),
         admin: dict[str, Any] = Depends(require_admin),
     ) -> Response:
         _verify_csrf(admin, csrf_token)
@@ -476,13 +477,80 @@ def create_app() -> FastAPI:
             )
             if not post:
                 raise HTTPException(status_code=404, detail="Post not found.")
-            if post.status != QueueStatus.FAILED:
-                raise HTTPException(status_code=409, detail="Only failed posts can be retried.")
+            if post.status == QueueStatus.RECONCILIATION_REQUIRED and not confirm_not_published:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "Verify the destination platform and confirm the post was not published."
+                    ),
+                )
+            if post.status not in {QueueStatus.FAILED, QueueStatus.RECONCILIATION_REQUIRED}:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Only failed or reconciled posts can be retried.",
+                )
+            reconciled = post.status == QueueStatus.RECONCILIATION_REQUIRED
             post.status = QueueStatus.APPROVED
             post.retry_count = 0
             post.error_message = None
             post.scheduled_for_utc = utcnow()
-            log_audit(session, AuditActor.WEB_ADMIN, "post_retried", queue_id=post.id)
+            log_audit(
+                session,
+                AuditActor.WEB_ADMIN,
+                "post_retried_after_reconciliation" if reconciled else "post_retried",
+                queue_id=post.id,
+                details={"operator_confirmed_not_published": reconciled},
+            )
+            card = _serialize_post(post)
+        return templates.TemplateResponse(
+            request, "_post_card.html", {"post": card, "csrf_token": admin["csrf"]}
+        )
+
+    @app.post(
+        "/dashboard/posts/{queue_id}/reconcile-published",
+        response_class=HTMLResponse,
+    )
+    async def dashboard_reconcile_published(
+        request: Request,
+        queue_id: str,
+        csrf_token: str = Form(...),
+        platform_post_id: str = Form(...),
+        published_url: str = Form(default=""),
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> Response:
+        _verify_csrf(admin, csrf_token)
+        normalized_post_id = platform_post_id.strip()
+        normalized_url = published_url.strip() or None
+        if not normalized_post_id:
+            raise HTTPException(status_code=422, detail="Platform post ID is required.")
+        if normalized_url and not normalized_url.startswith("https://"):
+            raise HTTPException(status_code=422, detail="Published URL must use HTTPS.")
+
+        with get_session() as session:
+            post = session.get(
+                PostQueue,
+                _parse_queue_uuid(queue_id),
+                options=[selectinload(PostQueue.account), selectinload(PostQueue.media)],
+            )
+            if not post:
+                raise HTTPException(status_code=404, detail="Post not found.")
+            if post.status != QueueStatus.RECONCILIATION_REQUIRED:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Only posts requiring reconciliation can be marked as published.",
+                )
+            post.status = QueueStatus.PUBLISHED
+            post.platform_post_id = normalized_post_id
+            post.published_url = normalized_url
+            post.published_at = utcnow()
+            post.error_message = None
+            log_audit(
+                session,
+                AuditActor.WEB_ADMIN,
+                "post_marked_published_after_reconciliation",
+                queue_id=post.id,
+                details={"platform_post_id": normalized_post_id, "published_url": normalized_url},
+            )
             card = _serialize_post(post)
         return templates.TemplateResponse(
             request, "_post_card.html", {"post": card, "csrf_token": admin["csrf"]}

@@ -12,7 +12,6 @@ from src.adapters.base import (
     PermanentPublishError,
     PublishResult,
     RefreshedTokens,
-    TokenRefreshError,
     poll_until_ready,
     raise_for_platform_response,
 )
@@ -93,10 +92,7 @@ class TikTokAdapter(BaseSocialAdapter):
                     "refresh_token": refresh_token,
                 },
             )
-            if resp.status_code >= 400:
-                raise TokenRefreshError(
-                    f"TikTok token refresh failed (HTTP {resp.status_code})."
-                )
+            raise_for_platform_response(resp, "TikTok token refresh")
             data = resp.json()
         expires_at = utcnow() + timedelta(seconds=int(data.get("expires_in", 86400)))
         return RefreshedTokens(
@@ -154,7 +150,9 @@ class TikTokAdapter(BaseSocialAdapter):
                     "source_info": source_info,
                 }
                 init_resp = await client.post(VIDEO_INIT_URL, headers=headers, json=init_payload)
-                raise_for_platform_response(init_resp, "TikTok video init")
+                raise_for_platform_response(
+                    init_resp, "TikTok video init", ambiguous_on_server_error=True
+                )
                 init_body = init_resp.json()
                 err = init_body.get("error", {})
                 if err.get("code") not in (None, "ok"):
@@ -181,7 +179,9 @@ class TikTokAdapter(BaseSocialAdapter):
                         },
                         content=video_bytes,
                     )
-                    raise_for_platform_response(put_resp, "TikTok video binary upload")
+                    raise_for_platform_response(
+                        put_resp, "TikTok video binary upload", ambiguous_on_server_error=True
+                    )
 
                 async def check_status() -> tuple[str, dict[str, object]]:
                     st_resp = await client.post(
@@ -189,7 +189,9 @@ class TikTokAdapter(BaseSocialAdapter):
                         headers=headers,
                         json={"publish_id": publish_id},
                     )
-                    raise_for_platform_response(st_resp, "TikTok publish status")
+                    raise_for_platform_response(
+                        st_resp, "TikTok publish status", ambiguous_on_server_error=True
+                    )
                     payload = st_resp.json()
                     status = payload.get("data", {}).get("status", "PROCESSING_UPLOAD")
                     return str(status), payload

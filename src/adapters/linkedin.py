@@ -10,9 +10,9 @@ from src.adapters.base import (
     AccountAuthResult,
     BaseSocialAdapter,
     PermanentPublishError,
+    PublishOutcomeUnknown,
     PublishResult,
     RefreshedTokens,
-    TokenRefreshError,
     poll_until_ready,
     raise_for_platform_response,
 )
@@ -95,10 +95,7 @@ class LinkedInAdapter(BaseSocialAdapter):
                     "client_secret": self.settings.linkedin_client_secret,
                 },
             )
-            if resp.status_code >= 400:
-                raise TokenRefreshError(
-                    f"LinkedIn token refresh failed (HTTP {resp.status_code})."
-                )
+            raise_for_platform_response(resp, "LinkedIn token refresh")
             data = resp.json()
         expires_at = utcnow() + timedelta(seconds=int(data.get("expires_in", 60 * 86400)))
         return RefreshedTokens(
@@ -271,11 +268,15 @@ class LinkedInAdapter(BaseSocialAdapter):
                 headers=self._rest_headers(access_token),
                 json=body,
             )
-            raise_for_platform_response(resp, "LinkedIn create post")
+            raise_for_platform_response(
+                resp, "LinkedIn create post", ambiguous_on_server_error=True
+            )
 
         post_urn = resp.headers.get("x-restli-id", "") or resp.headers.get("X-RestLi-Id", "")
         if not post_urn:
-            raise PermanentPublishError("LinkedIn create post response missing x-restli-id header.")
+            raise PublishOutcomeUnknown(
+                "LinkedIn may have created the post but returned no post ID."
+            )
         return PublishResult(
             platform_post_id=post_urn,
             published_url=f"https://www.linkedin.com/feed/update/{post_urn}",

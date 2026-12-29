@@ -7,6 +7,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from email.utils import parsedate_to_datetime
 from typing import Any
 
 import httpx
@@ -28,6 +29,20 @@ class PermanentPublishError(AdapterError):
 
 class TransientPublishError(AdapterError):
     """Retryable error (429 rate limits, 5xx upstream errors, timeouts)."""
+
+    def __init__(
+        self,
+        message: str,
+        retry_after_seconds: int | None = None,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = retry_after_seconds
+        self.status_code = status_code
+
+
+class PublishOutcomeUnknown(AdapterError):
+    """The platform may have accepted a publish request but its result was not confirmed."""
 
 
 class TokenRefreshError(AdapterError):
@@ -58,13 +73,41 @@ class PublishResult:
     raw_response: dict[str, Any] = field(default_factory=dict)
 
 
-def raise_for_platform_response(resp: httpx.Response, context: str) -> None:
+def raise_for_platform_response(
+    resp: httpx.Response,
+    context: str,
+    *,
+    ambiguous_on_server_error: bool = False,
+) -> None:
     """Classify HTTP responses into TransientPublishError vs PermanentPublishError."""
     if resp.status_code < 400:
         return
     message = f"{context} failed (HTTP {resp.status_code})."
-    if resp.status_code == 429 or resp.status_code >= 500:
-        raise TransientPublishError(message)
+    if ambiguous_on_server_error and (resp.status_code == 408 or resp.status_code >= 500):
+        raise PublishOutcomeUnknown(
+            f"{context} returned HTTP {resp.status_code}; outcome is unknown."
+        )
+    if resp.status_code in {408, 425, 429} or resp.status_code >= 500:
+        retry_after: int | None = None
+        header = resp.headers.get("Retry-After")
+        if header:
+            try:
+                retry_after = max(0, int(header))
+            except ValueError:
+                try:
+                    retry_at = parsedate_to_datetime(header)
+                    if retry_at.tzinfo is None:
+                        retry_at = retry_at.replace(tzinfo=UTC)
+                    retry_after = max(
+                        0, int((retry_at - datetime.now(UTC)).total_seconds())
+                    )
+                except (TypeError, ValueError, OverflowError):
+                    retry_after = None
+        raise TransientPublishError(
+            message,
+            retry_after_seconds=retry_after,
+            status_code=resp.status_code,
+        )
     raise PermanentPublishError(message)
 
 
@@ -85,7 +128,7 @@ async def poll_until_ready(
         if state in ready_states:
             return payload
         if state in failed_states:
-            raise PermanentPublishError(f"{context} failed with state={state!r}: {payload}")
+            raise PermanentPublishError(f"{context} failed with state={state!r}.")
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
             raise TransientPublishError(
@@ -165,6 +208,10 @@ async def ensure_fresh_token(
     dry_run: bool = False,
 ) -> str:
     """Return a valid plaintext access token, refreshing atomically if expiring soon."""
+    if session.get_bind().dialect.name == "postgresql":
+        # Serialize refresh-token rotation so replicas cannot race and invalidate
+        # one another when a provider rotates refresh tokens.
+        session.refresh(account, with_for_update=True)
     expires_at = ensure_utc(account.token_expires_at)
     threshold = utcnow() + timedelta(minutes=buffer_minutes)
     if expires_at is not None and expires_at > threshold:
@@ -180,7 +227,26 @@ async def ensure_fresh_token(
             f"for {account.handle}."
         )
 
-    refreshed = await adapter.refresh_access_token(refresh_token)
+    try:
+        refreshed = await adapter.refresh_access_token(refresh_token)
+    except TransientPublishError as exc:
+        if exc.status_code == 408 or (exc.status_code is not None and exc.status_code >= 500):
+            raise TokenRefreshError(
+                "OAuth token refresh outcome is uncertain; reconnect the social account."
+            ) from exc
+        raise
+    except (
+        httpx.ReadTimeout,
+        httpx.WriteTimeout,
+        httpx.ReadError,
+        httpx.WriteError,
+        httpx.RemoteProtocolError,
+        httpx.CloseError,
+        httpx.ProxyError,
+    ) as exc:
+        raise TokenRefreshError(
+            "OAuth token refresh could not be confirmed; reconnect the social account."
+        ) from exc
     account.access_token_enc = cipher.encrypt(refreshed.access_token)
     if refreshed.refresh_token:
         account.refresh_token_enc = cipher.encrypt(refreshed.refresh_token)

@@ -13,7 +13,7 @@ It combines an MCP server, a FastAPI application, a review dashboard, PostgreSQL
 - Validates drafts against platform-specific text and media requirements.
 - Places drafts in a human review queue before publishing.
 - Schedules approved posts for the publishing worker.
-- Tracks publishing status, retries, token health, and audit events.
+- Tracks publishing status, retries, token health, and audit events.\n- Uses capped jittered retries and puts ambiguous crash outcomes into a manual reconciliation state to reduce duplicate publishing.
 - Exposes tools to compatible AI clients through MCP Streamable HTTP.
 
 ## Supported platforms
@@ -185,6 +185,7 @@ Review `.env.example` for the complete list of supported settings. Do not switch
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Deployment Guide](docs/DEPLOYMENT.md)
+- Publishing reliability: stale jobs with unknown outcomes require platform verification before retry; delivery is not exactly-once.
 
 ## License
 
