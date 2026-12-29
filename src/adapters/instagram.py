@@ -169,11 +169,15 @@ class InstagramAdapter(BaseSocialAdapter):
                 f"{self._graph_base}/{ig_user_id}/media_publish",
                 data={"creation_id": creation_id, "access_token": access_token},
             )
-            raise_for_platform_response(pub_resp, "Instagram media publish", ambiguous_on_server_error=True)
+            raise_for_platform_response(
+                pub_resp, "Instagram media publish", ambiguous_on_server_error=True
+            )
             pub_data = pub_resp.json()
             media_id = str(pub_data.get("id", ""))
             if not media_id:
-                raise PublishOutcomeUnknown("Instagram may have published the media but returned no post ID.")
+                raise PublishOutcomeUnknown(
+                    "Instagram may have published the media but returned no post ID."
+                )
 
             permalink: str | None = None
             perm_resp = await client.get(
