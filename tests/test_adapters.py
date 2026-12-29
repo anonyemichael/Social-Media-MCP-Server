@@ -95,6 +95,7 @@ async def test_tiktok_file_upload_and_poll(
                     "data": {
                         "privacy_level_options": ["SELF_ONLY", "PUBLIC_TO_EVERYONE"],
                         "max_video_post_duration_sec": 300,
+                        "creator_username": "creator_name",
                     },
                     "error": {"code": "ok", "message": ""},
                 },
@@ -129,7 +130,7 @@ async def test_tiktok_file_upload_and_poll(
         res = await adapter.publish("tok", acct, post, sample_video, fake_storage)
 
     assert res.platform_post_id == "777888"
-    assert res.published_url == f"https://www.tiktok.com/{acct.handle}/video/777888"
+    assert res.published_url == "https://www.tiktok.com/@creator_name/video/777888"
 
 
 @pytest.mark.asyncio
@@ -328,7 +329,13 @@ async def test_tiktok_photo_direct_post_uses_verified_domain_and_creator_options
         respx.post("https://open.tiktokapis.com/v2/post/publish/creator_info/query/").mock(
             return_value=httpx.Response(
                 200,
-                json={"data": {"privacy_level_options": ["SELF_ONLY"]}, "error": {"code": "ok"}},
+                json={
+                    "data": {
+                        "privacy_level_options": ["SELF_ONLY"],
+                        "creator_username": "creator_name",
+                    },
+                    "error": {"code": "ok"},
+                },
             )
         )
         respx.post("https://open.tiktokapis.com/v2/post/publish/content/init/").mock(
@@ -349,7 +356,7 @@ async def test_tiktok_photo_direct_post_uses_verified_domain_and_creator_options
 
     assert result.platform_post_id == "photo_123"
     assert result.published_url == (
-        f"https://www.tiktok.com/@{account.handle.lstrip('@')}/photo/photo_123"
+        "https://www.tiktok.com/@creator_name/photo/photo_123"
     )
     assert init_payload["post_mode"] == "DIRECT_POST"
     assert init_payload["media_type"] == "PHOTO"
