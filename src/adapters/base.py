@@ -62,8 +62,7 @@ def raise_for_platform_response(resp: httpx.Response, context: str) -> None:
     """Classify HTTP responses into TransientPublishError vs PermanentPublishError."""
     if resp.status_code < 400:
         return
-    body = resp.text[:500]
-    message = f"{context} failed (HTTP {resp.status_code}): {body}"
+    message = f"{context} failed (HTTP {resp.status_code})."
     if resp.status_code == 429 or resp.status_code >= 500:
         raise TransientPublishError(message)
     raise PermanentPublishError(message)

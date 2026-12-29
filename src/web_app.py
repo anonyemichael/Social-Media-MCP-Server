@@ -19,7 +19,6 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import selectinload
 
 from src.adapters import get_adapter
-from src.adapters.base import AdapterError
 from src.config import Settings, get_settings
 from src.db import (
     AuditActor,
@@ -52,6 +51,7 @@ templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 SESSION_COOKIE_NAME = "social_mcp_admin"
 OAUTH_STATE_COOKIE_NAME = "social_mcp_oauth_state"
+LOGIN_CSRF_COOKIE_NAME = "social_mcp_login_csrf"
 logger = logging.getLogger("social_mcp.web_app")
 
 
@@ -97,7 +97,12 @@ def _get_admin_session(request: Request) -> dict[str, Any] | None:
 
 def require_admin(request: Request) -> dict[str, Any]:
     session_data = _get_admin_session(request)
-    if not session_data or session_data.get("role") != "admin":
+    if (
+        not session_data
+        or session_data.get("role") != "admin"
+        or not isinstance(session_data.get("csrf"), str)
+        or len(session_data["csrf"]) < 32
+    ):
         raise HTTPException(
             status_code=303,
             detail="Login required",
@@ -160,6 +165,25 @@ def create_app() -> FastAPI:
         version="0.1.0",
         lifespan=app_lifespan,
     )
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next: Any) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+        )
+        if request.url.scheme == "https" or settings.environment == "production":
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        if request.url.path in {"/login", "/dashboard"} or request.url.path.startswith(
+            "/dashboard/"
+        ):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
 
     @app.middleware("http")
     async def mcp_oauth_middleware(request: Request, call_next: Any) -> Response:
@@ -246,16 +270,37 @@ def create_app() -> FastAPI:
     async def login_page(request: Request) -> Response:
         if _get_admin_session(request):
             return RedirectResponse(url="/dashboard", status_code=303)
-        return templates.TemplateResponse(request, "login.html", {"error": None})
+        csrf_token = secrets.token_urlsafe(32)
+        response = templates.TemplateResponse(
+            request, "login.html", {"error": None, "login_csrf_token": csrf_token}
+        )
+        current_settings = get_settings()
+        response.set_cookie(
+            LOGIN_CSRF_COOKIE_NAME,
+            csrf_token,
+            httponly=True,
+            samesite="strict",
+            secure=current_settings.cookie_secure,
+            max_age=600,
+            path="/login",
+        )
+        return response
 
     @app.post("/login", response_class=HTMLResponse)
-    async def login_submit(request: Request, admin_token: str = Form(...)) -> Response:
+    async def login_submit(
+        request: Request,
+        admin_token: str = Form(...),
+        csrf_token: str = Form(...),
+    ) -> Response:
         current_settings = get_settings()
+        expected_csrf = request.cookies.get(LOGIN_CSRF_COOKIE_NAME, "")
+        if not expected_csrf or not secrets.compare_digest(expected_csrf, csrf_token):
+            raise HTTPException(status_code=403, detail="Invalid login CSRF token.")
         if not verify_admin_token(admin_token, current_settings.dashboard_admin_token):
             return templates.TemplateResponse(
                 request,
                 "login.html",
-                {"error": "Invalid admin token."},
+                {"error": "Invalid admin token.", "login_csrf_token": csrf_token},
                 status_code=401,
             )
         csrf = secrets.token_urlsafe(24)
@@ -265,6 +310,7 @@ def create_app() -> FastAPI:
             ttl_seconds=86400,
         )
         resp = RedirectResponse(url="/dashboard", status_code=303)
+        resp.delete_cookie(LOGIN_CSRF_COOKIE_NAME, path="/login")
         resp.set_cookie(
             SESSION_COOKIE_NAME,
             cookie_val,
@@ -540,24 +586,25 @@ def create_app() -> FastAPI:
 
         adapter = get_adapter(plat, current_settings)
         verifier, challenge = generate_pkce_pair()
-        nonce = secrets.token_urlsafe(16)
-        state = sign_payload(
-            {"platform": plat.value, "verifier": verifier, "nonce": nonce},
+        oauth_state = secrets.token_urlsafe(32)
+        state_cookie = sign_payload(
+            {"state": oauth_state, "platform": plat.value, "verifier": verifier},
             secret=current_settings.session_secret,
             ttl_seconds=600,
         )
         redirect_uri = current_settings.oauth_callback_url(plat.value)
         auth_url = adapter.build_auth_url(
-            state=state, code_challenge=challenge, redirect_uri=redirect_uri
+            state=oauth_state, code_challenge=challenge, redirect_uri=redirect_uri
         )
         resp = RedirectResponse(url=auth_url, status_code=302)
         resp.set_cookie(
             OAUTH_STATE_COOKIE_NAME,
-            state,
+            state_cookie,
             httponly=True,
             samesite="lax",
             secure=current_settings.cookie_secure,
             max_age=600,
+            path="/connect",
         )
         return resp
 
@@ -573,19 +620,34 @@ def create_app() -> FastAPI:
         del admin
         current_settings = get_settings()
         if error:
-            return RedirectResponse(url=f"/dashboard?error={error}", status_code=303)
+            resp = RedirectResponse(url="/dashboard?error=platform_oauth_denied", status_code=303)
+            resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
+            return resp
         try:
             plat = Platform(platform.lower())
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=f"Unknown platform: {platform}") from exc
 
         state_cookie = request.cookies.get(OAUTH_STATE_COOKIE_NAME, "")
-        if not state or not state_cookie or not secrets.compare_digest(state, state_cookie):
-            return RedirectResponse(url="/dashboard?error=invalid_oauth_state", status_code=303)
+        if not code:
+            resp = RedirectResponse(url="/dashboard?error=missing_oauth_code", status_code=303)
+            resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
+            return resp
+        if not state or not state_cookie:
+            resp = RedirectResponse(url="/dashboard?error=invalid_oauth_state", status_code=303)
+            resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
+            return resp
 
-        state_data = verify_signed_payload(state, current_settings.session_secret)
-        if not state_data or state_data.get("platform") != plat.value:
-            return RedirectResponse(url="/dashboard?error=expired_oauth_state", status_code=303)
+        state_data = verify_signed_payload(state_cookie, current_settings.session_secret)
+        expected_state = str(state_data.get("state", "")) if state_data else ""
+        if (
+            not state_data
+            or not secrets.compare_digest(state, expected_state)
+            or state_data.get("platform") != plat.value
+        ):
+            resp = RedirectResponse(url="/dashboard?error=expired_oauth_state", status_code=303)
+            resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
+            return resp
 
         adapter = get_adapter(plat, current_settings)
         redirect_uri = current_settings.oauth_callback_url(plat.value)
@@ -595,11 +657,15 @@ def create_app() -> FastAPI:
                 code_verifier=str(state_data["verifier"]),
                 redirect_uri=redirect_uri,
             )
-        except AdapterError as exc:
-            logger.warning("OAuth callback failed for %s: %s", plat.value, exc)
-            return RedirectResponse(
+        except Exception as exc:
+            logger.warning(
+                "OAuth callback failed for %s (%s)", plat.value, type(exc).__name__
+            )
+            resp = RedirectResponse(
                 url=f"/dashboard?error={plat.value}_oauth_failed", status_code=303
             )
+            resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
+            return resp
 
         cipher = TokenCipher(current_settings.fernet_key)
         with get_session() as session:
@@ -639,7 +705,7 @@ def create_app() -> FastAPI:
             )
 
         resp = RedirectResponse(url=f"/dashboard?connected={plat.value}", status_code=303)
-        resp.delete_cookie(OAUTH_STATE_COOKIE_NAME)
+        resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
         return resp
 
     # Mount MCP Streamable HTTP app

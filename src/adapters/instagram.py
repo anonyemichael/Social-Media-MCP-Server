@@ -106,7 +106,7 @@ class InstagramAdapter(BaseSocialAdapter):
             )
             if resp.status_code >= 400:
                 raise TokenRefreshError(
-                    f"Meta token refresh failed (HTTP {resp.status_code}): {resp.text[:300]}"
+                    f"Meta token refresh failed (HTTP {resp.status_code})."
                 )
             data = resp.json()
         expires_at = utcnow() + timedelta(seconds=int(data.get("expires_in", 60 * 86400)))
@@ -148,7 +148,7 @@ class InstagramAdapter(BaseSocialAdapter):
             creation_id = create_resp.json().get("id")
             if not creation_id:
                 raise PermanentPublishError(
-                    f"Instagram container response missing id: {create_resp.text}"
+                    f"Instagram container creation failed (HTTP {create_resp.status_code})."
                 )
 
             async def check_container() -> tuple[str, dict[str, object]]:

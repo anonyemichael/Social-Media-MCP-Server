@@ -110,10 +110,18 @@ class OAuthJWTVerifier:
         if not self.jwks_url:
             raise AuthError("OAUTH_JWKS_URL is not configured.")
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(self.jwks_url)
-            resp.raise_for_status()
-            jwks = resp.json()
+        try:
+            async with httpx.AsyncClient(
+                timeout=10.0, follow_redirects=False, trust_env=False
+            ) as client:
+                resp = await client.get(self.jwks_url)
+                resp.raise_for_status()
+                jwks = resp.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise AuthError("Unable to retrieve OAuth signing keys.") from exc
+
+        if not isinstance(jwks, dict) or not isinstance(jwks.get("keys"), list):
+            raise AuthError("OAuth signing-key response is invalid.")
 
         self._jwks_cache = jwks
         self._jwks_fetched_at = now
@@ -131,6 +139,8 @@ class OAuthJWTVerifier:
     async def verify_token(self, token: str) -> dict[str, Any]:
         if not token:
             raise AuthError("Missing bearer token.")
+        if len(token) > 16_384:
+            raise AuthError("Bearer token exceeds the maximum accepted size.")
 
         try:
             header = jwt.get_unverified_header(token)
@@ -140,40 +150,75 @@ class OAuthJWTVerifier:
         kid = header.get("kid")
         alg = header.get("alg")
         if alg not in {"RS256", "RS384", "RS512", "ES256", "ES384"}:
-            raise AuthError(f"Unsupported JWT signing algorithm: {alg}")
+            raise AuthError("Unsupported JWT signing algorithm.")
+        if not kid:
+            raise AuthError("JWT key id (kid) is required.")
+        if not self.issuer_url or not self.audience or not self.jwks_url:
+            raise AuthError("OAuth issuer, JWKS URL, and audience must all be configured.")
+        parsed_jwks_url = urlparse(self.jwks_url)
+        if (
+            parsed_jwks_url.scheme != "https"
+            or not parsed_jwks_url.hostname
+            or parsed_jwks_url.username is not None
+            or parsed_jwks_url.password is not None
+            or parsed_jwks_url.query
+            or parsed_jwks_url.fragment
+        ):
+            raise AuthError("JWKS URL must be an absolute HTTPS URL without credentials.")
 
         jwks = await self._get_jwks()
         jwk_match = next(
-            (k for k in jwks.get("keys", []) if kid is None or k.get("kid") == kid), None
+            (
+                k for k in jwks.get("keys", [])
+                if isinstance(k, dict) and k.get("kid") == kid
+                and k.get("use", "sig") == "sig"
+                and k.get("alg", alg) == alg
+                and ((alg.startswith("RS") and k.get("kty") == "RSA")
+                     or (alg.startswith("ES") and k.get("kty") == "EC"))
+            ),
+            None,
         )
         if jwk_match is None:
             jwks = await self._get_jwks(force_refresh=True)
             jwk_match = next(
-                (k for k in jwks.get("keys", []) if kid is None or k.get("kid") == kid), None
+                (
+                    k for k in jwks.get("keys", [])
+                    if isinstance(k, dict) and k.get("kid") == kid
+                    and k.get("use", "sig") == "sig"
+                    and k.get("alg", alg) == alg
+                    and ((alg.startswith("RS") and k.get("kty") == "RSA")
+                         or (alg.startswith("ES") and k.get("kty") == "EC"))
+                ),
+                None,
             )
         if jwk_match is None:
             raise AuthError("Signing key (kid) not found in JWKS.")
 
-        public_key = self._build_key_from_jwk(jwk_match)
-        options = {"verify_aud": bool(self.audience), "verify_iss": False}
         try:
+            public_key = self._build_key_from_jwk(jwk_match)
             claims = jwt.decode(
                 token,
                 key=public_key,
                 algorithms=[alg],
-                audience=self.audience or None,
-                options=options,
+                audience=self.audience,
+                issuer=self.issuer_url,
+                options={
+                    "require": ["exp", "iat", "sub", "iss", "aud"],
+                    "verify_aud": True,
+                    "verify_iss": False,
+                },
+                leeway=30,
             )
-        except jwt.PyJWTError as exc:
-            raise AuthError(f"Token validation failed: {exc}") from exc
+        except (jwt.PyJWTError, ValueError, TypeError) as exc:
+            raise AuthError("Token validation failed.") from exc
 
-        # Issuer comparison tolerant of a single trailing slash (common across Auth0/Clerk/etc.)
-        if self.issuer_url:
-            token_iss = str(claims.get("iss", "")).rstrip("/")
-            if token_iss != self.issuer_url:
-                raise AuthError("Token issuer mismatch.")
+        token_issuer = claims.get("iss")
+        if not isinstance(token_issuer, str) or token_issuer.rstrip("/") != self.issuer_url:
+            raise AuthError("Token issuer mismatch.")
 
         sub = claims.get("sub")
+        if not isinstance(sub, str) or not sub:
+            raise AuthError("Token subject is missing.")
         if self.allowed_owner_sub and sub != self.allowed_owner_sub:
             raise AuthError("Token subject is not authorized to access this server.")
 
@@ -208,6 +253,10 @@ def _b64url_decode(data: str) -> bytes:
 
 def sign_payload(payload: dict[str, Any], secret: str, ttl_seconds: int = 86400) -> str:
     """Create a compact HMAC-SHA256 signed token carrying JSON payload + expiry."""
+    if len(secret) < 32:
+        raise SecurityError("SESSION_SECRET must contain at least 32 characters.")
+    if ttl_seconds <= 0:
+        raise SecurityError("Signed-token lifetime must be positive.")
     body = {**payload, "_exp": int(time.time()) + ttl_seconds}
     encoded = _b64url_encode(json.dumps(body, separators=(",", ":")).encode("utf-8"))
     sig = hmac.new(secret.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).digest()
@@ -216,7 +265,7 @@ def sign_payload(payload: dict[str, Any], secret: str, ttl_seconds: int = 86400)
 
 def verify_signed_payload(token: str, secret: str) -> dict[str, Any] | None:
     """Verify HMAC-SHA256 signed token and return payload if valid and unexpired."""
-    if not token or "." not in token:
+    if len(secret) < 32 or not token or "." not in token:
         return None
     try:
         encoded, sig_str = token.rsplit(".", 1)
@@ -226,7 +275,8 @@ def verify_signed_payload(token: str, secret: str) -> dict[str, Any] | None:
         if not hmac.compare_digest(_b64url_encode(expected), sig_str):
             return None
         payload = json.loads(_b64url_decode(encoded).decode("utf-8"))
-        if int(payload.get("_exp", 0)) < int(time.time()):
+        expiry = payload.get("_exp")
+        if not isinstance(expiry, int) or expiry <= int(time.time()):
             return None
         return payload
     except Exception:
@@ -255,30 +305,35 @@ def generate_pkce_pair() -> tuple[str, str]:
 
 
 def _is_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast:
-        return False
-    if ip.is_reserved or ip.is_unspecified:
-        return False
-    # Handle IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1)
+    """Allow only globally routable unicast addresses."""
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return _is_ip_allowed(ip.ipv4_mapped)
-    return True
+    return ip.is_global
 
 
 def validate_external_url(url: str, resolve_dns: bool = True) -> str:
     """Validate that an external media URL is safe to fetch (prevents SSRF)."""
-    parsed = urlparse(url)
+    try:
+        parsed = urlparse(url)
+    except ValueError as exc:
+        raise SSRFBlockedError("Malformed media URL.") from exc
     if parsed.scheme not in {"http", "https"}:
         raise SSRFBlockedError(
             f"Disallowed URL scheme: {parsed.scheme!r}. Only http/https allowed."
         )
+    if parsed.username is not None or parsed.password is not None:
+        raise SSRFBlockedError("URLs containing embedded credentials are not allowed.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise SSRFBlockedError("URL contains an invalid port.") from exc
     host = parsed.hostname
     if not host:
         raise SSRFBlockedError("URL is missing a hostname.")
 
-    lower_host = host.lower()
+    lower_host = host.rstrip(".").lower()
     if lower_host in {"localhost", "metadata.google.internal", "metadata"} or lower_host.endswith(
-        ".local"
+        (".local", ".localhost", ".internal")
     ):
         raise SSRFBlockedError(f"Blocked internal hostname: {host}")
 
@@ -297,7 +352,7 @@ def validate_external_url(url: str, resolve_dns: bool = True) -> str:
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         try:
             addr_info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-        except socket.gaierror as exc:
+        except OSError as exc:
             raise SSRFBlockedError(f"Could not resolve hostname {host!r}: {exc}") from exc
         if not addr_info:
             raise SSRFBlockedError(f"Hostname {host!r} resolved to no addresses.")

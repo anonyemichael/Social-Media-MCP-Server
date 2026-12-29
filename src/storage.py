@@ -140,6 +140,7 @@ async def download_media_safely(
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(timeout_seconds),
         follow_redirects=False,
+        trust_env=False,
         transport=transport,
     ) as client:
         for _ in range(max_redirects + 1):
