@@ -92,8 +92,9 @@ def raise_for_platform_response(
                 if isinstance(error, dict):
                     code = str(error.get("code", "")).strip().lower()
                     message_text = str(error.get("message", "")).strip()
-                    if code not in {"", "ok", "0", "200"} or (
-                        message_text and code not in {"ok", "0", "200"}
+                    if error and (
+                        code not in {"ok", "0", "200"}
+                        or (message_text and code not in {"ok", "0", "200"})
                     ):
                         if error.get("is_transient") or any(
                             token in code
