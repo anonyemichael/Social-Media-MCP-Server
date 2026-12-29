@@ -23,6 +23,8 @@ def test_health_metadata_and_mcp_401_challenge(test_settings: object) -> None:
     with TestClient(app) as client:
         health = client.get("/health")
         assert health.status_code == 200
+        assert health.headers["x-content-type-options"] == "nosniff"
+        assert health.headers["x-frame-options"] == "DENY"
         assert health.json()["status"] == "ok"
         assert health.json()["dry_run"] is True
 
@@ -73,6 +75,7 @@ def test_dashboard_login_csrf_and_approve_flow(
         # Unauthenticated dashboard redirects to /login
         redir = client.get("/dashboard", follow_redirects=False)
         assert redir.status_code == 303
+        assert redir.headers["cache-control"] == "no-store"
         assert redir.headers["location"] == "/login"
 
         # Bad admin token returns 401
