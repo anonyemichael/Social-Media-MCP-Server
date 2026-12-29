@@ -65,14 +65,12 @@ class TikTokAdapter(BaseSocialAdapter):
 
             info_resp = await client.get(
                 USER_INFO_URL,
-                params={"fields": "open_id,display_name,username"},
+                params={"fields": "open_id,display_name"},
                 headers={"Authorization": f"Bearer {access_token}"},
             )
             raise_for_platform_response(info_resp, "TikTok user info")
             user = info_resp.json().get("data", {}).get("user", {})
-            handle = user.get("username") or user.get("display_name") or open_id
-            if handle and not handle.startswith("@") and user.get("username"):
-                handle = f"@{handle}"
+            handle = user.get("display_name") or open_id
 
         expires_at = utcnow() + timedelta(seconds=int(tok.get("expires_in", 86400)))
         return AccountAuthResult(
@@ -346,10 +344,18 @@ class TikTokAdapter(BaseSocialAdapter):
                 raise PublishOutcomeUnknown(
                     "TikTok reported completion but did not return a public post ID."
                 )
-            handle = account.handle.lstrip("@")
+            username = str(creator.get("creator_username") or "").strip().lstrip("@")
+            if not username and account.handle.startswith("@"):
+                username = account.handle.lstrip("@")
+            content_type = "photo" if media.media_type == MediaType.IMAGE else "video"
+            content_url = (
+                f"https://www.tiktok.com/@{username}/{content_type}/{resolved_id}"
+                if username
+                else None
+            )
             return PublishResult(
                 platform_post_id=resolved_id,
-                published_url=f"https://www.tiktok.com/@{handle}/{'photo' if media.media_type == MediaType.IMAGE else 'video'}/{resolved_id}",
+                published_url=content_url,
                 raw_response=final_payload,
             )
         finally:
