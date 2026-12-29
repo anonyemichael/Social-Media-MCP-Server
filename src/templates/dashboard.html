@@ -13,6 +13,9 @@
 {% if error_msg %}
 <div class="card" style="border-color: var(--err);">Error: <strong>{{ error_msg }}</strong></div>
 {% endif %}
+{% if dry_run %}
+<div class="card muted">Simulation mode enabled — publishing is simulated and no live posts will be sent.</div>
+{% endif %}
 
 <section class="card">
   <h3 style="margin-top:0;">Connected Social Accounts</h3>
@@ -39,7 +42,7 @@
 <section class="grid" aria-label="Queue overview">
   {% for st in statuses %}
   <a class="card" style="text-decoration:none;" href="/dashboard?status={{ st }}">
-    <span class="muted">{{ st.replace("_", " ") }}</span>
+    <span class="muted">{% if st == 'pending_review' %}Needs review{% else %}{{ st.replace("_", " ") }}{% endif %}</span>
     <strong style="font-size:1.35rem;">{{ queue_counts.get(st, 0) }}</strong>
   </a>
   {% endfor %}
