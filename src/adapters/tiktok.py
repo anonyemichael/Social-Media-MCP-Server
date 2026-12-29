@@ -30,7 +30,7 @@ PUBLISH_STATUS_URL = "https://open.tiktokapis.com/v2/post/publish/status/fetch/"
 
 class TikTokAdapter(BaseSocialAdapter):
     platform = Platform.TIKTOK
-    scopes = ("user.info.basic", "video.publish")
+    scopes = ("user.info.basic", "video.publish", "video.list")
 
     def build_auth_url(self, state: str, code_challenge: str, redirect_uri: str) -> str:
         params = {
