@@ -224,24 +224,32 @@ async def process_claimed_post(
         with get_session() as session:
             db_post = session.get(PostQueue, post_id)
             if db_post:
-                db_post.status = QueueStatus.PUBLISHED
-                db_post.platform_post_id = result.platform_post_id
-                db_post.published_url = result.published_url
-                db_post.published_at = utcnow()
+                if settings.dry_run:
+                    db_post.status = QueueStatus.SIMULATED
+                    db_post.platform_post_id = result.platform_post_id
+                    db_post.published_url = None
+                    db_post.published_at = None
+                    action = "post_simulated"
+                else:
+                    db_post.status = QueueStatus.PUBLISHED
+                    db_post.platform_post_id = result.platform_post_id
+                    db_post.published_url = result.published_url
+                    db_post.published_at = utcnow()
+                    action = "post_published"
                 db_post.error_message = None
                 log_audit(
                     session,
                     AuditActor.WORKER,
-                    "post_published",
+                    action,
                     queue_id=db_post.id,
                     details={
                         "platform": db_post.platform,
                         "platform_post_id": result.platform_post_id,
-                        "published_url": result.published_url,
+                        "published_url": result.published_url if not settings.dry_run else None,
                         "dry_run": settings.dry_run,
                     },
                 )
-        return QueueStatus.PUBLISHED
+        return QueueStatus.SIMULATED if settings.dry_run else QueueStatus.PUBLISHED
 
     except TransientPublishError as exc:
         with get_session() as session:
