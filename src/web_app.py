@@ -15,7 +15,7 @@ from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, Respo
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from mcp.server.transport_security import TransportSecuritySettings
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import selectinload
 
 from src.adapters import get_adapter
@@ -27,6 +27,7 @@ from src.db import (
     PostQueue,
     QueueStatus,
     SocialAccount,
+    StagedMedia,
     ensure_utc,
     get_engine,
     get_session,
@@ -377,6 +378,35 @@ def create_app() -> FastAPI:
                 for a in accounts
             ]
             post_cards = [_serialize_post(p) for p in posts]
+            status_counts = {
+                status.value: count
+                for status, count in session.execute(
+                    select(PostQueue.status, func.count(PostQueue.id)).group_by(PostQueue.status)
+                ).all()
+            }
+            media_items = (
+                session.execute(
+                    select(StagedMedia).order_by(StagedMedia.created_at.desc()).limit(12)
+                )
+                .scalars()
+                .all()
+            )
+            media_cards = [
+                {
+                    "id": str(item.id),
+                    "url": item.public_url,
+                    "media_type": item.media_type.value,
+                    "mime_type": item.mime_type,
+                    "file_size_bytes": item.file_size_bytes,
+                    "width": item.width,
+                    "height": item.height,
+                    "duration_seconds": item.duration_seconds,
+                    "created_at": ensure_utc(item.created_at).isoformat(timespec="minutes")
+                    if item.created_at
+                    else "",
+                }
+                for item in media_items
+            ]
 
         return templates.TemplateResponse(
             request,
@@ -387,6 +417,8 @@ def create_app() -> FastAPI:
                 "platforms": [p.value for p in Platform],
                 "accounts": account_cards,
                 "posts": post_cards,
+                "status_counts": status_counts,
+                "media_items": media_cards,
                 "csrf_token": admin["csrf"],
                 "dry_run": current_settings.dry_run,
                 "connected_msg": connected,

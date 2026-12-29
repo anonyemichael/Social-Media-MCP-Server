@@ -1,5 +1,5 @@
 {% extends "base.html" %}
-{% block title %}Dashboard — Social MCP Queue{% endblock %}
+{% block title %}Dashboard — Social Media Workspace{% endblock %}
 {% block header_actions %}
 <form method="post" action="/logout" style="margin:0;">
   <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -7,48 +7,64 @@
 </form>
 {% endblock %}
 {% block content %}
-{% if connected_msg %}
-<div class="card" style="border-color: var(--ok);">Connected account for <strong>{{ connected_msg }}</strong>.</div>
-{% endif %}
-{% if error_msg %}
-<div class="card" style="border-color: var(--err);">Error: <strong>{{ error_msg }}</strong></div>
-{% endif %}
-
-<section class="card">
-  <h3 style="margin-top:0;">Connected Social Accounts</h3>
-  <div class="row" style="margin-bottom:0.75rem;">
+<div class="page-intro">
+  <div><div class="eyebrow">Workspace overview</div><h1>Your publishing desk</h1><p class="muted">Manage connected channels, review content and keep scheduled publishing on track.</p></div>
+  <span class="badge {% if dry_run %}badge-warn{% else %}badge-ok{% endif %}">{% if dry_run %}Simulation mode enabled{% else %}Live publishing mode{% endif %}</span>
+</div>
+{% if connected_msg %}<div class="notice notice-success" role="status"><strong>Account connected.</strong> {{ connected_msg }} is ready to manage.</div>{% endif %}
+{% if error_msg %}<div class="notice notice-error" role="alert"><strong>We couldn't complete that action.</strong> {{ error_msg }} <span class="muted">Review the message, correct the issue and try again.</span></div>{% endif %}
+<section class="grid" aria-label="Publishing overview">
+  <div class="stat"><div class="stat-label">Needs review</div><div class="stat-value">{{ status_counts.get('pending_review', 0) }}</div></div>
+  <div class="stat"><div class="stat-label">Approved / queued</div><div class="stat-value">{{ status_counts.get('approved', 0) }}</div></div>
+  <div class="stat"><div class="stat-label">Published</div><div class="stat-value">{{ status_counts.get('published', 0) }}</div></div>
+  <div class="stat"><div class="stat-label">Needs attention</div><div class="stat-value">{{ status_counts.get('failed', 0) + status_counts.get('reconciliation_required', 0) }}</div></div>
+</section>
+<section class="card" aria-labelledby="accounts-heading">
+  <div class="card-heading"><div><h2 id="accounts-heading">Connected accounts</h2><p class="muted">Connection health and available channels</p></div><span class="badge badge-info">{{ accounts|length }} connected</span></div>
+  {% if accounts %}
+  <div class="account-list">
     {% for a in accounts %}
-    <div style="background: var(--bg); border:1px solid var(--border); padding:0.5rem 0.75rem; border-radius:8px;">
-      <strong>{{ a.platform }}</strong> · {{ a.handle }}
-      <span class="badge {% if a.token_health == 'ok' %}badge-ok{% elif a.token_health == 'expiring_soon' %}badge-warn{% else %}badge-err{% endif %}">
-        {{ a.token_health }}
-      </span>
+    <div class="account">
+      <div class="row" style="justify-content:space-between"><strong>{{ a.platform|capitalize }}</strong><span class="badge {% if a.token_health == 'ok' and a.is_active %}badge-ok{% elif a.token_health == 'expiring_soon' %}badge-warn{% else %}badge-err{% endif %}">{% if not a.is_active %}Inactive{% else %}{{ a.token_health.replace('_',' ') }}{% endif %}</span></div>
+      <span class="muted">{{ a.handle }}</span>
+      {% if a.is_active %}<span class="muted">Account active</span>{% else %}<span class="muted">Reconnect or reactivate this account before publishing.</span>{% endif %}
     </div>
-    {% else %}
-    <span class="muted">No accounts connected yet.</span>
     {% endfor %}
   </div>
-  <div class="row">
-    <span class="muted">Connect:</span>
-    {% for p in platforms %}
-    <a class="btn btn-ghost" href="/connect/{{ p }}">+ {{ p|capitalize }}</a>
+  {% else %}<div class="empty"><strong>No connected accounts yet</strong><p>Connect a social channel to start managing posts.</p></div>{% endif %}
+  <div class="row" style="margin-top:1rem"><span class="muted">Connect a channel</span>{% for p in platforms %}<a class="btn btn-ghost" href="/connect/{{ p }}">+ {{ p|capitalize }}</a>{% endfor %}</div>
+</section>
+<section aria-labelledby="queue-heading">
+  <div class="card-heading"><div><h2 id="queue-heading">Content queue</h2><p class="muted">Review drafts and monitor publishing progress.</p></div></div>
+  <nav class="tabs" aria-label="Filter posts by status">
+    {% for st in statuses %}
+    <a class="tab {% if st == active_status %}active{% endif %}" href="/dashboard?status={{ st }}" {% if st == active_status %}aria-current="page"{% endif %}>
+      {{ st.replace("_", " ") }} <span class="tab-count">{{ status_counts.get(st, 0) }}</span>
+    </a>
     {% endfor %}
+  </nav>
+  <div id="queue-list" aria-live="polite">
+    {% for post in posts %}{% include "_post_card.html" %}
+    {% else %}<div class="empty"><strong>Nothing here yet</strong><p>No posts currently have the <strong>{{ active_status.replace('_',' ') }}</strong> status.</p><span class="muted">Choose another status above to view the rest of your queue.</span></div>{% endfor %}
   </div>
 </section>
-
-<nav class="tabs">
-  {% for st in statuses %}
-  <a class="tab {% if st == active_status %}active{% endif %}" href="/dashboard?status={{ st }}">
-    {{ st.replace("_", " ") }}
-  </a>
-  {% endfor %}
-</nav>
-
-<section id="queue-list">
-  {% for post in posts %}
-    {% include "_post_card.html" %}
-  {% else %}
-    <div class="card muted">No posts in <strong>{{ active_status }}</strong>.</div>
-  {% endfor %}
+<section class="card" aria-labelledby="media-heading">
+  <div class="card-heading"><div><h2 id="media-heading">Recent media library</h2><p class="muted">Latest staged assets available to your publishing workflow.</p></div><span class="badge badge-info">{{ media_items|length }} recent</span></div>
+  {% if media_items %}
+  <div class="media-grid">
+    {% for item in media_items %}
+    <article class="media-item">
+      <a href="{{ item.url }}" target="_blank" rel="noopener noreferrer" aria-label="Open staged {{ item.media_type }} asset" style="display:block;color:inherit;text-decoration:none">
+        <div class="media-preview">
+          {% if item.media_type == 'image' %}<img src="{{ item.url }}" alt="Staged image asset" loading="lazy">
+          {% elif item.media_type == 'video' %}<video src="{{ item.url }}" preload="metadata" muted aria-label="Video preview"></video>
+          {% else %}<span class="media-placeholder" aria-hidden="true">▧</span>{% endif %}
+        </div>
+        <div class="media-info"><strong>{{ item.media_type|capitalize }} · {{ item.mime_type }}</strong><small>{{ item.width or '—' }} × {{ item.height or '—' }} · {{ (item.file_size_bytes / 1048576)|round(2) }} MB</small><small>Added {{ item.created_at }}</small></div>
+      </a>
+    </article>
+    {% endfor %}
+  </div>
+  {% else %}<div class="empty"><strong>Your media library is empty</strong><p>Media staged for posts will appear here.</p></div>{% endif %}
 </section>
 {% endblock %}

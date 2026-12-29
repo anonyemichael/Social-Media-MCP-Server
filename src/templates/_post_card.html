@@ -1,97 +1,45 @@
-<article class="card" id="post-{{ post.id }}">
-  <div class="row" style="justify-content: space-between; margin-bottom:0.5rem;">
+<article class="card post-card" id="post-{{ post.id }}">
+  <div class="post-meta">
     <div class="row">
-      <span class="badge badge-info">{{ post.platform }}</span>
-      <strong>{{ post.handle }}</strong>
-      <span class="badge {% if post.status == 'published' %}badge-ok{% elif post.status in ['failed', 'rejected'] %}badge-err{% elif post.status in ['approved', 'publishing', 'reconciliation_required'] %}badge-warn{% elif post.status == 'simulated' %}badge-info{% else %}badge-info{% endif %}">
-        {{ post.status }}
-      </span>
+      <span class="badge badge-info">{{ post.platform }}</span><strong>{{ post.handle }}</strong>
+      <span class="badge {% if post.status == 'published' %}badge-ok{% elif post.status in ['failed', 'rejected'] %}badge-err{% elif post.status in ['approved', 'publishing', 'reconciliation_required'] %}badge-warn{% else %}badge-info{% endif %}">{{ post.status.replace('_',' ') }}</span>
     </div>
-    <span class="muted">Scheduled: {{ post.scheduled_for_utc }} UTC</span>
+    <span class="muted">Scheduled for {{ post.scheduled_for_utc or 'Not scheduled' }} UTC</span>
   </div>
-
-  {% if post.title %}<h4 style="margin:0.25rem 0;">{{ post.title }}</h4>{% endif %}
-  <p style="white-space: pre-wrap; margin: 0.4rem 0 0.75rem;">{{ post.caption }}</p>
-
+  {% if post.title %}<h3>{{ post.title }}</h3>{% endif %}
+  <p class="post-content">{{ post.caption }}</p>
   {% if post.media_url %}
-  <div style="margin-bottom:0.75rem;">
-    {% if post.media_type == 'video' %}
-    <video controls preload="metadata" style="max-width:360px; max-height:240px; border-radius:6px;" src="{{ post.media_url }}"></video>
-    {% else %}
-    <img alt="staged media" style="max-width:360px; max-height:240px; border-radius:6px;" src="{{ post.media_url }}">
-    {% endif %}
-  </div>
-  {% endif %}
-
-  {% if post.published_url %}
-  <p class="muted">Published: <a style="color:var(--accent);" href="{{ post.published_url }}" target="_blank" rel="noopener">{{ post.published_url }}</a></p>
-  {% endif %}
-  {% if post.status == 'reconciliation_required' %}
-  <p class="muted" style="font-size:0.85rem;">The worker stopped with an unknown publishing outcome. Check the destination platform before retrying; automatic retry is disabled to prevent duplicate posts.</p>
-  {% endif %}
-  {% if post.error_message %}
-  <p style="color:#fca5a5; font-size:0.85rem;">Error: {{ post.error_message }} (retries: {{ post.retry_count }})</p>
-  {% endif %}
-
-  <div class="row">
+  <div style="margin:.8rem 0">
+    {% if post.media_type == 'video' %}<video controls preload="metadata" class="post-media" src="{{ post.media_url }}">Your browser does not support embedded video.</video>
+    {% else %}<img alt="Media attached to this post" loading="lazy" class="post-media" src="{{ post.media_url }}">{% endif %}
+  </div>{% endif %}
+  {% if post.published_url %}<p class="muted">Published destination: <a href="{{ post.published_url }}" target="_blank" rel="noopener noreferrer">View live post ↗</a></p>{% endif %}
+  {% if post.status == 'reconciliation_required' %}<div class="notice notice-error"><strong>Publishing outcome needs verification.</strong><p class="muted" style="margin:.3rem 0 0">Check the destination platform before retrying. Automatic retry is disabled to prevent duplicate posts.</p></div>{% endif %}
+  {% if post.error_message %}<p class="error-text"><strong>Publishing error:</strong> {{ post.error_message }} <span class="muted">· Attempts: {{ post.retry_count }}</span></p>{% endif %}
+  <div class="post-actions">
     {% if post.status == 'pending_review' %}
-    <form hx-post="/dashboard/posts/{{ post.id }}/approve" hx-target="#post-{{ post.id }}" hx-swap="outerHTML">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button class="btn btn-ok" type="submit">Approve</button>
-    </form>
+    <form hx-post="/dashboard/posts/{{ post.id }}/approve" hx-target="#post-{{ post.id }}" hx-swap="outerHTML"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn btn-ok" type="submit">Approve post</button></form>
     {% endif %}
-
     {% if post.status in ['pending_review', 'approved'] %}
-    <form hx-post="/dashboard/posts/{{ post.id }}/reject" hx-target="#post-{{ post.id }}" hx-swap="outerHTML">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button class="btn btn-err" type="submit">Reject</button>
-    </form>
+    <form hx-post="/dashboard/posts/{{ post.id }}/reject" hx-target="#post-{{ post.id }}" hx-swap="outerHTML" hx-confirm="Reject this post? It will remain in your rejected queue."><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn btn-err" type="submit">Reject</button></form>
     {% endif %}
-
     {% if post.status == 'failed' %}
-    <form hx-post="/dashboard/posts/{{ post.id }}/retry" hx-target="#post-{{ post.id }}" hx-swap="outerHTML">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <button class="btn btn-primary" type="submit">Retry Now</button>
-    </form>
+    <form hx-post="/dashboard/posts/{{ post.id }}/retry" hx-target="#post-{{ post.id }}" hx-swap="outerHTML"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button class="btn btn-primary" type="submit">Retry publishing</button></form>
     {% elif post.status == 'reconciliation_required' %}
-    <form hx-post="/dashboard/posts/{{ post.id }}/retry" hx-target="#post-{{ post.id }}" hx-swap="outerHTML">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <label class="muted"><input type="checkbox" name="confirm_not_published" value="true" required> I checked the platform and confirmed this post was not published.</label>
-      <button class="btn btn-primary" type="submit">Retry after verification</button>
-    </form>
-    <form hx-post="/dashboard/posts/{{ post.id }}/reconcile-published" hx-target="#post-{{ post.id }}" hx-swap="outerHTML">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <label class="muted">Platform post ID</label>
-      <input type="text" name="platform_post_id" required>
-      <label class="muted">Published URL (optional)</label>
-      <input type="url" name="published_url" placeholder="https://...">
-      <button class="btn btn-ok" type="submit">Mark as published</button>
-    </form>
+    <form hx-post="/dashboard/posts/{{ post.id }}/retry" hx-target="#post-{{ post.id }}" hx-swap="outerHTML"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><label class="muted"><input type="checkbox" name="confirm_not_published" value="true" required> I checked the platform and confirmed it was not published.</label><button class="btn btn-primary" type="submit">Retry after verification</button></form>
+    <form hx-post="/dashboard/posts/{{ post.id }}/reconcile-published" hx-target="#post-{{ post.id }}" hx-swap="outerHTML"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><label class="muted" for="platform-post-{{ post.id }}">Platform post ID</label><input id="platform-post-{{ post.id }}" type="text" name="platform_post_id" required><label class="muted" for="published-url-{{ post.id }}">Published URL (optional)</label><input id="published-url-{{ post.id }}" type="url" name="published_url" placeholder="https://..."><button class="btn btn-ok" type="submit">Confirm as published</button></form>
     {% endif %}
-
-    <button class="btn btn-ghost"
-            hx-get="/dashboard/posts/{{ post.id }}/audit"
-            hx-target="#audit-{{ post.id }}"
-            hx-swap="innerHTML">
-      Audit Log
-    </button>
+    <button class="btn btn-ghost" hx-get="/dashboard/posts/{{ post.id }}/audit" hx-target="#audit-{{ post.id }}" hx-swap="innerHTML" aria-controls="audit-{{ post.id }}">View audit log</button>
   </div>
-
   {% if post.status in ['pending_review', 'approved'] %}
-  <details style="margin-top:0.75rem;">
-    <summary class="muted" style="cursor:pointer;">Edit draft</summary>
-    <form style="margin-top:0.5rem;" hx-post="/dashboard/posts/{{ post.id }}/edit" hx-target="#post-{{ post.id }}" hx-swap="outerHTML">
+  <details><summary>Edit draft and schedule</summary>
+    <form style="margin-top:.8rem" hx-post="/dashboard/posts/{{ post.id }}/edit" hx-target="#post-{{ post.id }}" hx-swap="outerHTML">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <label class="muted">Title (optional / required for YouTube)</label>
-      <input type="text" name="title" value="{{ post.title or '' }}" style="margin:0.25rem 0 0.5rem;">
-      <label class="muted">Caption</label>
-      <textarea name="caption" rows="3" style="margin:0.25rem 0 0.5rem;">{{ post.caption }}</textarea>
-      <label class="muted">Scheduled UTC</label>
-      <input type="datetime-local" name="scheduled_for_utc" value="{{ post.scheduled_input }}" style="margin:0.25rem 0 0.5rem;">
-      <button class="btn btn-primary" type="submit">Save Changes</button>
+      <div class="field"><label for="post-title-{{ post.id }}" class="muted">Title (optional; required for YouTube)</label><input id="post-title-{{ post.id }}" type="text" name="title" value="{{ post.title or '' }}"></div>
+      <div class="field"><label for="post-caption-{{ post.id }}" class="muted">Caption</label><textarea id="post-caption-{{ post.id }}" name="caption" rows="4">{{ post.caption }}</textarea></div>
+      <div class="field"><label for="post-schedule-{{ post.id }}" class="muted">Scheduled time (UTC)</label><input id="post-schedule-{{ post.id }}" type="datetime-local" name="scheduled_for_utc" value="{{ post.scheduled_input }}"></div>
+      <button class="btn btn-primary" type="submit">Save changes</button>
     </form>
-  </details>
-  {% endif %}
-
-  <div id="audit-{{ post.id }}" style="margin-top:0.5rem;"></div>
+  </details>{% endif %}
+  <div id="audit-{{ post.id }}" style="margin-top:.6rem" aria-live="polite"></div>
 </article>
