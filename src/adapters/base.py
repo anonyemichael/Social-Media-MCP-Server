@@ -30,9 +30,15 @@ class PermanentPublishError(AdapterError):
 class TransientPublishError(AdapterError):
     """Retryable error (429 rate limits, 5xx upstream errors, timeouts)."""
 
-    def __init__(self, message: str, retry_after_seconds: int | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        retry_after_seconds: int | None = None,
+        status_code: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.retry_after_seconds = retry_after_seconds
+        self.status_code = status_code
 
 
 class PublishOutcomeUnknown(AdapterError):
@@ -93,7 +99,11 @@ def raise_for_platform_response(
                     retry_after = max(0, int((retry_at - datetime.now(timezone.utc)).total_seconds()))
                 except (TypeError, ValueError, OverflowError):
                     retry_after = None
-        raise TransientPublishError(message, retry_after_seconds=retry_after)
+        raise TransientPublishError(
+            message,
+            retry_after_seconds=retry_after,
+            status_code=resp.status_code,
+        )
     raise PermanentPublishError(message)
 
 
@@ -213,7 +223,26 @@ async def ensure_fresh_token(
             f"for {account.handle}."
         )
 
-    refreshed = await adapter.refresh_access_token(refresh_token)
+    try:
+        refreshed = await adapter.refresh_access_token(refresh_token)
+    except TransientPublishError as exc:
+        if exc.status_code == 408 or (exc.status_code is not None and exc.status_code >= 500):
+            raise TokenRefreshError(
+                "OAuth token refresh outcome is uncertain; reconnect the social account."
+            ) from exc
+        raise
+    except (
+        httpx.ReadTimeout,
+        httpx.WriteTimeout,
+        httpx.ReadError,
+        httpx.WriteError,
+        httpx.RemoteProtocolError,
+        httpx.CloseError,
+        httpx.ProxyError,
+    ) as exc:
+        raise TokenRefreshError(
+            "OAuth token refresh could not be confirmed; reconnect the social account."
+        ) from exc
     account.access_token_enc = cipher.encrypt(refreshed.access_token)
     if refreshed.refresh_token:
         account.refresh_token_enc = cipher.encrypt(refreshed.refresh_token)
