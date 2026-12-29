@@ -170,6 +170,7 @@ def test_backoff_is_capped_jittered_and_honors_retry_after() -> None:
     assert backoff_seconds(3, jitter=False) == 480
     assert backoff_seconds(10, jitter=False) == 3600
     assert backoff_seconds(1, retry_after_seconds=90, jitter=False) == 90
+    assert backoff_seconds(1, retry_after_seconds=90) >= 90
     assert backoff_seconds(1, retry_after_seconds=9000, jitter=False) == 3600
     assert 24 <= backoff_seconds(1) <= 36
 
