@@ -4,7 +4,7 @@ A self-hosted social publishing server that lets AI assistants prepare, validate
 
 It combines an MCP server, a FastAPI application, a review dashboard, PostgreSQL, S3-compatible media storage, and a separate publishing worker.
 
-> **Publishing safety:** Posts enter the review queue first. Keep `DRY_RUN=true` during setup and testing. A dry run is a simulation, not proof of a successful platform publication.
+> **Publishing safety:** Posts enter the review queue first. Keep `DRY_RUN=true` during setup and testing. A dry run is a simulation, not proof of a successful platform publication. Simulated posts are marked `simulated` and are not counted as published.
 
 ## What it does
 
