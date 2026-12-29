@@ -124,18 +124,27 @@ class YouTubeAdapter(BaseSocialAdapter):
         while offset < total_size:
             chunk_end_exclusive = min(offset + UPLOAD_CHUNK_SIZE, total_size)
             chunk = file_bytes[offset:chunk_end_exclusive]
-            response = await client.put(
-                upload_uri,
-                headers={
-                    "Authorization": f"Bearer {access_token}",
-                    "Content-Type": mime_type,
-                    "Content-Length": str(len(chunk)),
-                    "Content-Range": (
-                        f"bytes {offset}-{chunk_end_exclusive - 1}/{total_size}"
-                    ),
-                },
-                content=chunk,
-            )
+            try:
+                response = await client.put(
+                    upload_uri,
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Content-Type": mime_type,
+                        "Content-Length": str(len(chunk)),
+                        "Content-Range": (
+                            f"bytes {offset}-{chunk_end_exclusive - 1}/{total_size}"
+                        ),
+                    },
+                    content=chunk,
+                )
+            except (httpx.ReadTimeout, httpx.WriteTimeout) as exc:
+                if chunk_end_exclusive == total_size:
+                    raise PublishOutcomeUnknown(
+                        "YouTube final upload chunk timed out; the video may have been created."
+                    ) from exc
+                raise TransientPublishError(
+                    "YouTube media chunk timed out before the final chunk; upload can be restarted."
+                ) from exc
             raise_for_platform_response(
                 response,
                 "YouTube video binary upload",
@@ -206,17 +215,22 @@ class YouTubeAdapter(BaseSocialAdapter):
             }
 
             async with self._client(timeout=180.0) as client:
-                init_resp = await client.post(
-                    UPLOAD_URL,
-                    params={"uploadType": "resumable", "part": "snippet,status"},
-                    headers={
-                        "Authorization": f"Bearer {access_token}",
-                        "Content-Type": "application/json; charset=UTF-8",
-                        "X-Upload-Content-Length": str(len(file_bytes)),
-                        "X-Upload-Content-Type": media.mime_type,
-                    },
-                    json=metadata,
-                )
+                try:
+                    init_resp = await client.post(
+                        UPLOAD_URL,
+                        params={"uploadType": "resumable", "part": "snippet,status"},
+                        headers={
+                            "Authorization": f"Bearer {access_token}",
+                            "Content-Type": "application/json; charset=UTF-8",
+                            "X-Upload-Content-Length": str(len(file_bytes)),
+                            "X-Upload-Content-Type": media.mime_type,
+                        },
+                        json=metadata,
+                    )
+                except (httpx.ReadTimeout, httpx.WriteTimeout) as exc:
+                    raise TransientPublishError(
+                        "YouTube upload session initialization timed out before media upload."
+                    ) from exc
                 raise_for_platform_response(init_resp, "YouTube resumable upload init")
                 upload_uri = init_resp.headers.get("location")
                 if not upload_uri:
