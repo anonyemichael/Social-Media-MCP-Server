@@ -209,3 +209,22 @@ async def test_pinned_transport_rewrites_connection_to_validated_ip(
         assert pinned_request.extensions["sni_hostname"] == b"media.example.test"
     finally:
         await transport.aclose()
+
+
+@pytest.mark.asyncio
+async def test_download_rejects_compressed_http_body() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "image/png", "Content-Encoding": "gzip"},
+            content=b"compressed",
+        )
+
+    with pytest.raises(MediaDownloadError, match="Compressed HTTP"):
+        await download_media_safely(
+            "https://93.184.216.34/file.png",
+            MediaType.IMAGE,
+            1024,
+            resolve_dns=False,
+            transport=httpx.MockTransport(handler),
+        )
