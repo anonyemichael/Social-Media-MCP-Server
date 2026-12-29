@@ -58,16 +58,22 @@ async def test_youtube_resumable_upload(
     post = _make_post(acct, sample_video, caption="My YT desc", title="My YT Title")
     adapter = YouTubeAdapter(test_settings)
     upload_uri = "https://www.googleapis.com/upload/youtube/v3/videos?upload_id=abc"
+    init_metadata: dict[str, object] = {}
+
+    def capture_init(request: httpx.Request) -> httpx.Response:
+        init_metadata.update(json.loads(request.content))
+        return httpx.Response(200, headers={"Location": upload_uri})
 
     with respx.mock:
         respx.post("https://www.googleapis.com/upload/youtube/v3/videos").mock(
-            return_value=httpx.Response(200, headers={"Location": upload_uri})
+            side_effect=capture_init
         )
         respx.put(upload_uri).mock(return_value=httpx.Response(200, json={"id": "yt_vid_123"}))
         res = await adapter.publish("tok", acct, post, sample_video, fake_storage)
 
     assert res.platform_post_id == "yt_vid_123"
     assert res.published_url == "https://www.youtube.com/watch?v=yt_vid_123"
+    assert "selfDeclaredMadeForKids" not in init_metadata["status"]
 
 
 @pytest.mark.asyncio
@@ -137,6 +143,7 @@ async def test_instagram_container_poll_and_publish(
     post = _make_post(acct, sample_image, caption="IG post")
     adapter = InstagramAdapter(test_settings)
     base = f"https://graph.facebook.com/{test_settings.meta_graph_api_version}"
+    assert test_settings.meta_graph_api_version == "v27.0"
     seen_auth_params: dict[str, str] = {}
 
     def capture_container(request: httpx.Request) -> httpx.Response:
@@ -244,7 +251,8 @@ async def test_linkedin_headers_image_and_post(
         respx.post("https://api.linkedin.com/rest/posts").mock(side_effect=capture_post)
         res = await adapter.publish("tok", acct, post, sample_image, fake_storage)
 
-    assert seen_headers["linkedin-version"] == test_settings.linkedin_api_version
+    assert test_settings.linkedin_api_version == "202611"
+    assert seen_headers["linkedin-version"] == "202611"
     assert seen_headers["x-restli-protocol-version"] == "2.0.0"
     assert res.platform_post_id == "urn:li:share:555"
 
