@@ -69,7 +69,12 @@ class S3R2Storage:
         self.default_ttl = settings.s3_presigned_url_ttl_seconds
         client_kwargs: dict[str, object] = {
             "region_name": settings.s3_region or "auto",
-            "config": BotoConfig(signature_version="s3v4", retries={"mode": "standard", "total_max_attempts": 5}, connect_timeout=10, read_timeout=60),
+            "config": BotoConfig(
+                signature_version="s3v4",
+                retries={"mode": "standard", "total_max_attempts": 5},
+                connect_timeout=10,
+                read_timeout=60,
+            ),
         }
         if settings.s3_endpoint_url:
             client_kwargs["endpoint_url"] = settings.s3_endpoint_url
@@ -132,7 +137,11 @@ class S3R2Storage:
     def abort_incomplete_uploads(self, older_than: datetime) -> int:
         """Abort abandoned multipart uploads older than a UTC cutoff."""
         aborted = 0
-        cutoff = older_than.replace(tzinfo=UTC) if older_than.tzinfo is None else older_than.astimezone(UTC)
+        cutoff = (
+            older_than.replace(tzinfo=UTC)
+            if older_than.tzinfo is None
+            else older_than.astimezone(UTC)
+        )
         paginator = self._client.get_paginator("list_multipart_uploads")
         for page in paginator.paginate(Bucket=self.bucket):
             for upload in page.get("Uploads", []):
