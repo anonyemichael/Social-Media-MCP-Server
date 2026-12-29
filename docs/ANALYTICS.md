@@ -13,7 +13,7 @@ numeric metrics, the available metric names, and a sanitized reason when data is
   one connected account, or one selected published post. It never treats dry-run/simulated
   posts as real publications.
 - `get_analytics_report(account_id?, platform?, queue_id?, start_date?, end_date?, limit?)`:
-  returns matching snapshots, latest measurements per post, and totals computed from each
+  returns matching snapshots, latest measurements per post, and totals grouped by account/platform, computed from each
   post's latest snapshot (not the sum of historical snapshots).
 
 Date filters apply to snapshot capture time and use inclusive UTC calendar dates. Results

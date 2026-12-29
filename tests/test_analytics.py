@@ -91,6 +91,7 @@ def test_report_returns_historical_snapshots(seeded_accounts):
     assert len(report["posts"]) == 1
     assert report["posts"][0]["latest_metrics"]["likes"] == 5
     assert report["totals"]["likes"] == 5
+    assert report["groups"][0]["metrics"]["likes"] == 5
 
 
 async def test_tiktok_video_lookup_paginates_until_post_is_found(test_settings):

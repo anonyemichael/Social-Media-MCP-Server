@@ -232,7 +232,20 @@ def register_analytics_tools(mcp: Any) -> None:
                 }
 
         totals: dict[str, float] = {}
+        grouped: dict[str, dict[str, Any]] = {}
         for item in latest.values():
+            group_key = f"{item['account_id']}:{item['platform']}"
+            group = grouped.setdefault(
+                group_key,
+                {
+                    "account_id": item["account_id"],
+                    "handle": item["handle"],
+                    "platform": item["platform"],
+                    "post_count": 0,
+                    "metrics": {},
+                },
+            )
+            group["post_count"] += 1
             for name, value in item["latest_metrics"].items():
                 if (
                     isinstance(value, (int, float))
@@ -240,6 +253,7 @@ def register_analytics_tools(mcp: Any) -> None:
                     and name not in {"averageViewDuration", "averageViewPercentage"}
                 ):
                     totals[name] = totals.get(name, 0) + value
+                    group["metrics"][name] = group["metrics"].get(name, 0) + value
 
         return {
             "ok": True,
@@ -252,6 +266,7 @@ def register_analytics_tools(mcp: Any) -> None:
             "snapshot_count": len(snapshots),
             "post_count": len(latest),
             "totals": totals,
+            "groups": list(grouped.values()),
             "posts": list(latest.values()),
             "snapshots": snapshots,
             "truncated": truncated,
