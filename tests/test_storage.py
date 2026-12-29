@@ -5,17 +5,19 @@ from __future__ import annotations
 import io
 import json
 import subprocess
+from datetime import timedelta
 from pathlib import Path
 
 import httpx
 import pytest
 from PIL import Image
 
-from src.db import MediaType, get_session
+from src.db import MediaType, StagedMedia, get_session, utcnow
 from src.security import SSRFBlockedError
 from src.storage import (
     MediaDownloadError,
     MediaInspectionError,
+    cleanup_orphaned_media,
     download_media_safely,
     inspect_media,
     stage_media_from_url,
@@ -160,3 +162,21 @@ def test_dns_pinning_rejects_mixed_public_and_private_answers(
     )
     with pytest.raises(SSRFBlockedError, match="non-public"):
         resolve_public_ip("media.example", 443)
+
+
+def test_cleanup_removes_only_unreferenced_old_media(
+    sample_image: object,
+    fake_storage: FakeStorage,
+) -> None:
+    media_id = sample_image.id
+    object_key = sample_image.r2_key
+    with get_session() as session:
+        media = session.get(StagedMedia, media_id)
+        assert media is not None
+        media.created_at = utcnow() - timedelta(days=60)
+        deleted = cleanup_orphaned_media(
+            session, fake_storage, utcnow() - timedelta(days=30)
+        )
+        assert deleted == 1
+        assert session.get(StagedMedia, media_id) is None
+    assert object_key not in fake_storage.objects
