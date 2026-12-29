@@ -147,7 +147,7 @@ async def stage_media_from_url(
                 "height": staged.height,
                 "duration_seconds": staged.duration_seconds,
             }
-    except (SSRFBlockedError, MediaError, ValueError) as exc:
+    except (SSRFBlockedError, MediaError, ValueError, PermissionError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
