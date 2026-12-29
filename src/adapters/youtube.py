@@ -171,7 +171,7 @@ class YouTubeAdapter(BaseSocialAdapter):
 
             video_id = str(data.get("id", ""))
             if not video_id:
-                raise PermanentPublishError(f"YouTube response missing video id: {data}")
+                raise PublishOutcomeUnknown("YouTube may have created the video but returned no video ID.")
             return PublishResult(
                 platform_post_id=video_id,
                 published_url=f"https://www.youtube.com/watch?v={video_id}",
