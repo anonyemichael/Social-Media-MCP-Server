@@ -241,3 +241,49 @@ def test_ambiguous_publish_requires_platform_check_before_retry(
         saved = session.get(PostQueue, uuid.UUID(queue_id))
         assert saved is not None
         assert saved.status == QueueStatus.APPROVED
+
+
+def test_ambiguous_publish_can_be_marked_published_after_verification(
+    seeded_accounts: dict[Platform, SocialAccount],
+) -> None:
+    account = seeded_accounts[Platform.X]
+    with get_session() as session:
+        post = PostQueue(
+            account_id=account.id,
+            platform=Platform.X.value,
+            caption="Confirmed published post",
+            scheduled_for_utc=utcnow(),
+            status=QueueStatus.RECONCILIATION_REQUIRED,
+            error_message="Publishing outcome is unknown.",
+        )
+        session.add(post)
+        session.flush()
+        queue_id = str(post.id)
+
+    app = create_app()
+    with TestClient(app) as client:
+        login_csrf = _extract_login_csrf(client.get("/login").text)
+        client.post(
+            "/login",
+            data={"admin_token": "test-admin-secret-token", "csrf_token": login_csrf},
+        )
+        dashboard = client.get("/dashboard?status=reconciliation_required")
+        csrf = _extract_csrf(dashboard.text)
+        response = client.post(
+            f"/dashboard/posts/{queue_id}/reconcile-published",
+            data={
+                "csrf_token": csrf,
+                "platform_post_id": "tweet_123",
+                "published_url": "https://x.com/example/status/tweet_123",
+            },
+        )
+        assert response.status_code == 200
+        assert "published" in response.text
+
+    with get_session() as session:
+        saved = session.get(PostQueue, uuid.UUID(queue_id))
+        assert saved is not None
+        assert saved.status == QueueStatus.PUBLISHED
+        assert saved.platform_post_id == "tweet_123"
+        assert saved.published_url == "https://x.com/example/status/tweet_123"
+        assert saved.published_at is not None
