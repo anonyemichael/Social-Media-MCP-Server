@@ -120,7 +120,8 @@ def raise_for_platform_response(
                         if code == "privacy_level_option_mismatch":
                             raise PermanentPublishError(
                                 "The configured TikTok visibility is unavailable for this creator. "
-                                "Choose a privacy level returned by the latest creator-info response."
+                                "Choose a privacy level returned by the latest "
+                                "creator-info response."
                             )
                         if code == "url_ownership_unverified":
                             raise PermanentPublishError(
