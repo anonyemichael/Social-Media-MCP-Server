@@ -53,6 +53,49 @@
       {% block header_actions %}{% endblock %}
     </div>
   </header>
-  <main>{% block content %}{% endblock %}</main>
+  <main>
+    <div id="action-feedback" class="notice" role="status" aria-live="polite" hidden></div>
+    {% block content %}{% endblock %}
+  </main>
+  <script>
+    document.body.addEventListener("htmx:beforeRequest", (event) => {
+      const target = event.detail.target;
+      if (target) target.setAttribute("aria-busy", "true");
+    });
+    document.body.addEventListener("htmx:afterRequest", (event) => {
+      const target = event.detail.target;
+      if (target) target.removeAttribute("aria-busy");
+    });
+    document.body.addEventListener("htmx:responseError", (event) => {
+      const panel = document.getElementById("action-feedback");
+      if (!panel) return;
+      const response = event.detail.xhr;
+      let detail = "";
+      try {
+        const body = JSON.parse(response.responseText || "{}");
+        detail = typeof body.detail === "string" ? body.detail : "";
+      } catch (_) {
+        detail = "";
+      }
+      const status = response.status;
+      const recovery = status === 403
+        ? "Refresh the page to get a fresh security token, then try again."
+        : status === 404
+          ? "This item may have been removed. Refresh the dashboard."
+          : status === 409
+            ? "The item may have changed state. Refresh the queue before retrying."
+            : status === 422 || status === 400
+              ? "Check the form fields and correct the highlighted information."
+              : "Check your connection and account status, then retry if the action is still available.";
+      panel.textContent = (detail || "The request could not be completed.") + " " + recovery;
+      panel.className = "notice notice-error";
+      panel.hidden = false;
+      panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    });
+    document.body.addEventListener("htmx:afterSwap", () => {
+      const panel = document.getElementById("action-feedback");
+      if (panel) panel.hidden = true;
+    });
+  </script>
 </body>
 </html>
