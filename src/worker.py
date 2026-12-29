@@ -315,7 +315,8 @@ async def process_claimed_post(
                 return post.status
             post.status = QueueStatus.RECONCILIATION_REQUIRED
             post.error_message = (
-                "The platform may have accepted this post, but the worker could not confirm the result. "
+                "The platform may have accepted this post, but the worker could not "
+                "confirm the result. "
                 "Check the destination platform before retrying."
             )
             log_audit(
