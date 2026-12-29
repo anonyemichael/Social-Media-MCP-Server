@@ -27,12 +27,12 @@ are capped at 200 rows. Repeated refreshes create additional historical snapshot
 | Instagram | Instagram Graph API media insights: views, reach, likes, comments, shares, saves and total interactions when returned | Requests `instagram_manage_insights`; Meta app review/account eligibility applies. Existing accounts must reconnect to grant the new scope. |
 | TikTok | TikTok video list: views, likes, comments and shares | Requests `video.list`; app approval and reauthorization may be required. Pagination is cursor-based and bounded to 10 pages per post lookup. |
 | X | X API v2 public metrics: likes, reposts, replies, quotes and bookmarks | Uses only `public_metrics`. Impressions, link clicks and profile clicks are deliberately omitted because they require non-public/organic analytics access not guaranteed by the current app tier. |
-| LinkedIn | Explicitly unavailable | No verified member-post analytics entitlement is configured. Organization statistics are not substituted for member-post measurements. |
+| LinkedIn | Member Creator Post Analytics: impressions, reach, reshares, reactions, comments, saves, sends, link clicks, premium CTA clicks, follower gains and profile views when returned | Requests `r_member_postAnalytics`; Community Management API access and member consent are required. Unsupported metrics remain absent. |
 
 Provider metrics vary by post type, account type, API version, and app approval. Missing fields
 remain absent. A provider 401/403/404 produces an `unavailable` snapshot; other terminal
 provider failures are recorded as `error`. A partial set of Instagram metrics is recorded as
-`partial`. No engagement rate, reach, views, impressions, or clicks are estimated.
+`partial`. No engagement rate, reach, views, impressions, or clicks are estimated. LinkedIn metric requests use the member-post endpoint and return partial data when a metric is unsupported for the post or API version.
 
 ## Rate limits and safe operation
 

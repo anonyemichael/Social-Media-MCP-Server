@@ -138,3 +138,26 @@ async def test_provider_request_retries_rate_limit(monkeypatch):
         response = await _request(client, "GET", "https://provider.example/metrics")
     assert response.status_code == 200
     assert calls == 2
+
+
+async def test_linkedin_member_analytics_maps_only_returned_counts(test_settings):
+    calls = []
+
+    def handler(request):
+        query_type = request.url.params["queryType"]
+        calls.append(query_type)
+        return httpx.Response(200, json={"elements": [{"count": 7}]})
+
+    result = await collect_post_metrics(
+        Platform.LINKEDIN,
+        "test-token",
+        "urn:li:share:123456",
+        None,
+        test_settings,
+        transport=httpx.MockTransport(handler),
+    )
+    assert result["status"] == "available"
+    assert result["metrics"]["impressions"] == 7
+    assert result["metrics"]["clicks"] == 7
+    assert result["metrics"]["profile_views"] == 7
+    assert len(calls) == 11

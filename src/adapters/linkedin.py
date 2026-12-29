@@ -28,7 +28,7 @@ API_BASE = "https://api.linkedin.com/rest"
 
 class LinkedInAdapter(BaseSocialAdapter):
     platform = Platform.LINKEDIN
-    scopes = ("openid", "profile", "w_member_social")
+    scopes = ("openid", "profile", "w_member_social", "r_member_postAnalytics")
 
     @staticmethod
     def _validated_upload_url(value: str) -> str:

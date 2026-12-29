@@ -250,12 +250,83 @@ async def collect_post_metrics(
             return _result(platform, mapped, reason=None)
 
         if platform == Platform.LINKEDIN:
+            if post_id.startswith("urn:li:share:"):
+                entity = f"(share:{post_id})"
+            elif post_id.startswith("urn:li:ugcPost:"):
+                entity = f"(ugc:{post_id})"
+            else:
+                return _result(
+                    platform, {}, status="unavailable",
+                    reason="LinkedIn post ID is not a supported share or ugcPost URN.",
+                )
+            linkedin_headers = {
+                **headers,
+                "Linkedin-Version": settings.linkedin_api_version,
+                "X-Restli-Protocol-Version": "2.0.0",
+                "Content-Type": "application/json",
+            }
+            metric_names = {
+                "IMPRESSION": "impressions",
+                "MEMBERS_REACHED": "reach",
+                "RESHARE": "shares",
+                "REACTION": "reactions",
+                "COMMENT": "comments",
+                "POST_SAVE": "saves",
+                "POST_SEND": "sends",
+                "LINK_CLICKS": "clicks",
+                "PREMIUM_CTA_CLICKS": "premium_cta_clicks",
+                "FOLLOWER_GAINED_FROM_CONTENT": "followers_gained",
+                "PROFILE_VIEW_FROM_CONTENT": "profile_views",
+            }
+            values: dict[str, int] = {}
+            unavailable: list[str] = []
+            for query_type, metric_name in metric_names.items():
+                response = await _request(
+                    client,
+                    "GET",
+                    "https://api.linkedin.com/rest/memberCreatorPostAnalytics",
+                    headers=linkedin_headers,
+                    params={
+                        "q": "entity",
+                        "entity": entity,
+                        "queryType": query_type,
+                        "aggregation": "TOTAL",
+                    },
+                )
+                if response.status_code in {401, 403, 404}:
+                    return _result(
+                        platform, {}, status="unavailable",
+                        reason=(
+                            f"LinkedIn member analytics permission unavailable "
+                            f"(HTTP {response.status_code}); reconnect with approved "
+                            "r_member_postAnalytics access."
+                        ),
+                    )
+                if response.status_code >= 400:
+                    unavailable.append(metric_name)
+                    continue
+                elements = response.json().get("elements", [])
+                counts = [
+                    item.get("count") for item in elements
+                    if isinstance(item, dict)
+                    and isinstance(item.get("count"), (int, float))
+                    and not isinstance(item.get("count"), bool)
+                ]
+                if counts:
+                    values[metric_name] = sum(counts)
+                else:
+                    unavailable.append(metric_name)
+            if values:
+                return _result(
+                    platform, values,
+                    status="available" if len(values) == len(metric_names) else "partial",
+                    reason=(
+                        None if not unavailable
+                        else "Some LinkedIn metrics were unavailable for this post or API version."
+                    ),
+                )
             return _result(
                 platform, {}, status="unavailable",
-                reason=(
-                    "Member-post analytics are not enabled: this app has no verified member "
-                    "analytics entitlement. No organization-level or inferred "
-                    "metrics are substituted."
-                ),
+                reason="LinkedIn returned no supported member-post analytics metrics.",
             )
     return _result(platform, {}, status="unavailable", reason="Unsupported platform.")
