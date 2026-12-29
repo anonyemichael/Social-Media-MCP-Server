@@ -148,10 +148,12 @@ def test_ssrf_blocks_dangerous_urls(bad_url: str) -> None:
 def test_ssrf_allows_public_ip_and_signed_tokens() -> None:
     assert validate_external_url("https://93.184.216.34/video.mp4", resolve_dns=False)
 
-    token = sign_payload({"role": "admin", "csrf": "abc"}, secret="s3cr3t", ttl_seconds=60)
-    data = verify_signed_payload(token, secret="s3cr3t")
+    token = sign_payload({"role": "admin", "csrf": "abc"}, secret="s" * 32, ttl_seconds=60)
+    with pytest.raises(SecurityError, match="SESSION_SECRET"):
+        sign_payload({"role": "admin"}, secret="weak")
+    data = verify_signed_payload(token, secret="s" * 32)
     assert data is not None and data["role"] == "admin"
-    assert verify_signed_payload(token, secret="wrong") is None
+    assert verify_signed_payload(token, secret="w" * 32) is None
     assert verify_admin_token("pw", "pw") is True
     assert verify_admin_token("pw", "other") is False
 
