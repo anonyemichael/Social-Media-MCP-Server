@@ -50,12 +50,16 @@ def register_analytics_tools(mcp: Any) -> None:
     async def refresh_post_analytics(
         account_id: str,
         queue_id: str | None = None,
+        offset: int = 0,
+        limit: int = 50,
     ) -> dict[str, Any]:
-        """Fetch official analytics for up to 50 published posts and append snapshots."""
+        """Fetch official analytics for a bounded page of published posts."""
         try:
             account_uuid = _uuid(account_id, "account_id")
             post_uuid = _uuid(queue_id, "queue_id") if queue_id else None
-        except ValueError as exc:
+            bounded_offset = max(0, min(int(offset), 5000))
+            bounded_limit = max(1, min(int(limit), 50))
+        except (ValueError, TypeError) as exc:
             return {"ok": False, "error": str(exc)}
 
         settings = get_settings()
@@ -72,13 +76,19 @@ def register_analytics_tools(mcp: Any) -> None:
                     PostQueue.platform_post_id.is_not(None),
                 )
                 .order_by(PostQueue.published_at.desc(), PostQueue.created_at.desc())
-                .limit(50)
+                .offset(bounded_offset)
+                .limit(bounded_limit + 1)
             )
             if post_uuid is not None:
                 stmt = stmt.where(PostQueue.id == post_uuid)
             posts = session.execute(stmt).scalars().all()
+            has_more = len(posts) > bounded_limit
+            posts = posts[:bounded_limit]
             if not posts:
-                return {"ok": True, "created": 0, "message": "No real published posts matched."}
+                return {
+                    "ok": True, "created": 0, "next_offset": None,
+                    "message": "No real published posts matched.",
+                }
 
             adapter = get_adapter(account.platform, settings)
             try:
@@ -131,7 +141,12 @@ def register_analytics_tools(mcp: Any) -> None:
                     "available_metrics": snapshot.available_metrics,
                     "reason": snapshot.reason,
                 })
-            return {"ok": True, "created": len(created), "snapshots": created}
+            return {
+                "ok": True,
+                "created": len(created),
+                "snapshots": created,
+                "next_offset": bounded_offset + len(created) if has_more else None,
+            }
 
     @mcp.tool()
     def get_analytics_report(
@@ -141,6 +156,7 @@ def register_analytics_tools(mcp: Any) -> None:
         start_date: str | None = None,
         end_date: str | None = None,
         limit: int = 100,
+        offset: int = 0,
     ) -> dict[str, Any]:
         """Report analytics by account, platform, post and UTC snapshot date range."""
         try:
@@ -171,9 +187,12 @@ def register_analytics_tools(mcp: Any) -> None:
             stmt = stmt.where(AnalyticsSnapshot.captured_at < end)
 
         bounded_limit = max(1, min(int(limit), 200))
+        bounded_offset = max(0, min(int(offset), 5000))
         with get_session() as session:
             rows = session.execute(
-                stmt.order_by(AnalyticsSnapshot.captured_at.desc()).limit(bounded_limit + 1)
+                stmt.order_by(AnalyticsSnapshot.captured_at.desc())
+                .offset(bounded_offset)
+                .limit(bounded_limit + 1)
             ).all()
 
         truncated = len(rows) > bounded_limit

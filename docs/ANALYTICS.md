@@ -47,3 +47,8 @@ stored in snapshots or returned in tool results.
 Run `alembic upgrade head` before starting the application. The migration creates the
 append-only snapshot table and indexes for account/post date-range reporting. Run
 `pytest tests/test_analytics.py -q` and the full project test suite.
+
+
+## Pagination
+
+The refresh tool accepts an offset from 0 to 5000 and a page size from 1 to 50. The report tool accepts an offset from 0 to 5000 and a page size from 1 to 200. Both return `next_offset` when another page exists. TikTok's provider lookup separately uses cursor pagination with a hard cap of 10 pages per post.
