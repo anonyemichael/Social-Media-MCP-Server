@@ -1,0 +1,118 @@
+"""Tests for safe media downloading, Pillow/ffprobe inspection, and staging."""
+
+from __future__ import annotations
+
+import io
+import json
+import subprocess
+from pathlib import Path
+
+import httpx
+import pytest
+from PIL import Image
+
+from src.db import MediaType, get_session
+from src.security import SSRFBlockedError
+from src.storage import (
+    MediaDownloadError,
+    MediaInspectionError,
+    download_media_safely,
+    inspect_media,
+    stage_media_from_url,
+)
+from tests.conftest import FakeStorage
+
+
+def _make_png_bytes(width: int = 32, height: int = 48) -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (width, height), color=(20, 120, 220)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_stage_image_from_url_round_trip(
+    test_settings: object, fake_storage: FakeStorage
+) -> None:
+    png_bytes = _make_png_bytes(64, 64)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "image/png", "Content-Length": str(len(png_bytes))},
+            content=png_bytes,
+        )
+
+    transport = httpx.MockTransport(handler)
+    with get_session() as session:
+        staged = await stage_media_from_url(
+            session=session,
+            storage=fake_storage,
+            source_url="https://93.184.216.34/pic.png",
+            media_type=MediaType.IMAGE,
+            max_bytes=1024 * 1024,
+            resolve_dns=False,
+            transport=transport,
+        )
+        assert staged.media_type == MediaType.IMAGE
+        assert staged.mime_type == "image/png"
+        assert staged.width == 64
+        assert staged.height == 64
+        assert staged.r2_key in fake_storage.objects
+
+
+@pytest.mark.asyncio
+async def test_download_blocks_ssrf_redirect_and_oversize() -> None:
+    def redirect_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(302, headers={"Location": "http://127.0.0.1/admin"})
+
+    with pytest.raises(SSRFBlockedError):
+        await download_media_safely(
+            source_url="https://93.184.216.34/redirect",
+            media_type=MediaType.IMAGE,
+            max_bytes=1024,
+            resolve_dns=False,
+            transport=httpx.MockTransport(redirect_handler),
+        )
+
+    def big_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "image/png"},
+            content=b"x" * 2048,
+        )
+
+    with pytest.raises(MediaDownloadError, match="maximum allowed size"):
+        await download_media_safely(
+            source_url="https://93.184.216.34/huge.png",
+            media_type=MediaType.IMAGE,
+            max_bytes=512,
+            resolve_dns=False,
+            transport=httpx.MockTransport(big_handler),
+        )
+
+
+def test_inspect_video_uses_ffprobe_and_handles_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vid = tmp_path / "clip.mp4"
+    vid.write_bytes(b"mp4data")
+
+    monkeypatch.setattr("src.storage.shutil.which", lambda _: None)
+    with pytest.raises(MediaInspectionError, match="ffprobe is not installed"):
+        inspect_media(vid, MediaType.VIDEO, "video/mp4")
+
+    monkeypatch.setattr("src.storage.shutil.which", lambda _: "/usr/bin/ffprobe")
+    fake_stdout = json.dumps(
+        {
+            "streams": [{"codec_type": "video", "width": 1080, "height": 1920, "duration": "12.5"}],
+            "format": {"duration": "12.5"},
+        }
+    )
+    monkeypatch.setattr(
+        "src.storage.subprocess.run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=fake_stdout, stderr=""),
+    )
+    meta = inspect_media(vid, MediaType.VIDEO, "video/mp4")
+    assert meta.width == 1080
+    assert meta.height == 1920
+    assert meta.duration_seconds == 12.5

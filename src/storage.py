@@ -1,0 +1,319 @@
+"""Object storage (Cloudflare R2 / AWS S3), safe URL downloading, and media inspection."""
+
+from __future__ import annotations
+
+import json
+import mimetypes
+import shutil
+import subprocess
+import tempfile
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+from urllib.parse import urljoin, urlparse
+
+import boto3
+import httpx
+from botocore.config import Config as BotoConfig
+from PIL import Image, UnidentifiedImageError
+from sqlalchemy.orm import Session
+
+from src.config import Settings
+from src.db import MediaType, StagedMedia
+from src.security import SSRFBlockedError, validate_external_url
+
+
+class MediaError(Exception):
+    """Base error for media downloading, inspection, or storage failures."""
+
+
+class MediaDownloadError(MediaError):
+    """Raised when downloading media from a source URL fails or exceeds size limits."""
+
+
+class MediaInspectionError(MediaError):
+    """Raised when media type/dimensions/duration cannot be verified."""
+
+
+@dataclass(frozen=True)
+class MediaMetadata:
+    media_type: MediaType
+    mime_type: str
+    file_size_bytes: int
+    width: int | None
+    height: int | None
+    duration_seconds: float | None
+
+
+class StorageBackend(Protocol):
+    def upload_file(self, key: str, file_path: Path, content_type: str) -> str: ...
+    def upload_bytes(self, key: str, data: bytes, content_type: str) -> str: ...
+    def download_to_temp(self, key: str) -> Path: ...
+    def get_public_or_signed_url(self, key: str, expires_in: int | None = None) -> str: ...
+    def delete_object(self, key: str) -> None: ...
+
+
+class S3R2Storage:
+    """S3-compatible object storage wrapper supporting Cloudflare R2 and AWS S3."""
+
+    def __init__(self, settings: Settings) -> None:
+        self.bucket = settings.s3_bucket_name
+        self.public_base_url = settings.s3_public_base_url.rstrip("/")
+        self.default_ttl = settings.s3_presigned_url_ttl_seconds
+        client_kwargs: dict[str, object] = {
+            "region_name": settings.s3_region or "auto",
+            "config": BotoConfig(signature_version="s3v4"),
+        }
+        if settings.s3_endpoint_url:
+            client_kwargs["endpoint_url"] = settings.s3_endpoint_url
+        if settings.s3_access_key_id:
+            client_kwargs["aws_access_key_id"] = settings.s3_access_key_id
+        if settings.s3_secret_access_key:
+            client_kwargs["aws_secret_access_key"] = settings.s3_secret_access_key
+        self._client = boto3.client("s3", **client_kwargs)
+
+    def upload_file(self, key: str, file_path: Path, content_type: str) -> str:
+        self._client.upload_file(
+            Filename=str(file_path),
+            Bucket=self.bucket,
+            Key=key,
+            ExtraArgs={"ContentType": content_type},
+        )
+        return self.get_public_or_signed_url(key)
+
+    def upload_bytes(self, key: str, data: bytes, content_type: str) -> str:
+        self._client.put_object(
+            Bucket=self.bucket,
+            Key=key,
+            Body=data,
+            ContentType=content_type,
+        )
+        return self.get_public_or_signed_url(key)
+
+    def download_to_temp(self, key: str) -> Path:
+        suffix = Path(key).suffix or ".bin"
+        fd, raw_path = tempfile.mkstemp(prefix="social_mcp_", suffix=suffix)
+        temp_path = Path(raw_path)
+        try:
+            with open(fd, "wb") as handle:
+                self._client.download_fileobj(self.bucket, key, handle)
+        except Exception:
+            temp_path.unlink(missing_ok=True)
+            raise
+        return temp_path
+
+    def get_public_or_signed_url(self, key: str, expires_in: int | None = None) -> str:
+        if self.public_base_url:
+            return f"{self.public_base_url}/{key.lstrip('/')}"
+        return self._client.generate_presigned_url(
+            "get_object",
+            Params={"Bucket": self.bucket, "Key": key},
+            ExpiresIn=expires_in or self.default_ttl,
+        )
+
+    def delete_object(self, key: str) -> None:
+        self._client.delete_object(Bucket=self.bucket, Key=key)
+
+
+def _guess_extension(content_type: str, source_url: str, media_type: MediaType) -> str:
+    ext = mimetypes.guess_extension(content_type.split(";")[0].strip()) if content_type else None
+    if ext:
+        return ".jpg" if ext == ".jpe" else ext
+    url_ext = Path(urlparse(source_url).path).suffix
+    if url_ext and len(url_ext) <= 6:
+        return url_ext.lower()
+    return ".mp4" if media_type == MediaType.VIDEO else ".jpg"
+
+
+async def download_media_safely(
+    source_url: str,
+    media_type: MediaType,
+    max_bytes: int,
+    timeout_seconds: float = 60.0,
+    max_redirects: int = 5,
+    resolve_dns: bool = True,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> tuple[Path, str]:
+    """Download media while enforcing SSRF checks on every redirect hop and max byte limits."""
+    current_url = source_url
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(timeout_seconds),
+        follow_redirects=False,
+        transport=transport,
+    ) as client:
+        for _ in range(max_redirects + 1):
+            validate_external_url(current_url, resolve_dns=resolve_dns)
+            async with client.stream("GET", current_url) as resp:
+                if resp.status_code in {301, 302, 303, 307, 308}:
+                    location = resp.headers.get("location")
+                    if not location:
+                        raise MediaDownloadError("Redirect response missing Location header.")
+                    current_url = urljoin(current_url, location)
+                    continue
+
+                if resp.status_code >= 400:
+                    raise MediaDownloadError(
+                        f"Failed to download media: HTTP {resp.status_code} from {current_url}"
+                    )
+
+                content_type = resp.headers.get("content-type", "").split(";")[0].strip().lower()
+                content_length = resp.headers.get("content-length")
+                if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+                    raise MediaDownloadError(
+                        f"Media file exceeds maximum allowed size ({max_bytes} bytes)."
+                    )
+
+                suffix = _guess_extension(content_type, current_url, media_type)
+                fd, raw_path = tempfile.mkstemp(prefix="social_stage_", suffix=suffix)
+                temp_path = Path(raw_path)
+                total = 0
+                try:
+                    with open(fd, "wb") as handle:
+                        async for chunk in resp.aiter_bytes(chunk_size=65_536):
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise MediaDownloadError(
+                                    f"Media stream exceeded maximum allowed size "
+                                    f"({max_bytes} bytes)."
+                                )
+                            handle.write(chunk)
+                except Exception:
+                    temp_path.unlink(missing_ok=True)
+                    raise
+
+                if total == 0:
+                    temp_path.unlink(missing_ok=True)
+                    raise MediaDownloadError("Downloaded media file is empty.")
+
+                return temp_path, content_type
+
+    raise MediaDownloadError(f"Too many redirects while downloading {source_url}.")
+
+
+def _inspect_image(file_path: Path, declared_mime: str) -> MediaMetadata:
+    try:
+        with Image.open(file_path) as img:
+            img.verify()
+        with Image.open(file_path) as img:
+            width, height = img.size
+            fmt = (img.format or "").lower()
+    except (UnidentifiedImageError, OSError) as exc:
+        raise MediaInspectionError(f"Invalid or corrupted image file: {exc}") from exc
+
+    mime_map = {
+        "jpeg": "image/jpeg",
+        "png": "image/png",
+        "gif": "image/gif",
+        "webp": "image/webp",
+    }
+    mime_type = mime_map.get(fmt) or declared_mime or "image/jpeg"
+    return MediaMetadata(
+        media_type=MediaType.IMAGE,
+        mime_type=mime_type,
+        file_size_bytes=file_path.stat().st_size,
+        width=width,
+        height=height,
+        duration_seconds=None,
+    )
+
+
+def _inspect_video(file_path: Path, declared_mime: str) -> MediaMetadata:
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        raise MediaInspectionError(
+            "ffprobe is not installed on this host. Install ffmpeg to inspect video files."
+        )
+
+    cmd = [
+        ffprobe_bin,
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+        str(file_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
+    if proc.returncode != 0:
+        raise MediaInspectionError(f"ffprobe failed: {proc.stderr.strip() or 'unknown error'}")
+
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        raise MediaInspectionError("ffprobe returned invalid JSON output.") from exc
+
+    streams = data.get("streams", [])
+    video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
+    if not video_stream:
+        raise MediaInspectionError("No video stream found in uploaded file.")
+
+    width = int(video_stream["width"]) if video_stream.get("width") is not None else None
+    height = int(video_stream["height"]) if video_stream.get("height") is not None else None
+    fmt_info = data.get("format", {})
+    raw_duration = fmt_info.get("duration") or video_stream.get("duration")
+    duration = float(raw_duration) if raw_duration is not None else None
+
+    mime_type = declared_mime if declared_mime.startswith("video/") else "video/mp4"
+    return MediaMetadata(
+        media_type=MediaType.VIDEO,
+        mime_type=mime_type,
+        file_size_bytes=file_path.stat().st_size,
+        width=width,
+        height=height,
+        duration_seconds=duration,
+    )
+
+
+def inspect_media(file_path: Path, media_type: MediaType, declared_mime: str = "") -> MediaMetadata:
+    """Inspect image (Pillow) or video (ffprobe) metadata."""
+    if media_type == MediaType.IMAGE:
+        return _inspect_image(file_path, declared_mime)
+    return _inspect_video(file_path, declared_mime)
+
+
+async def stage_media_from_url(
+    session: Session,
+    storage: StorageBackend,
+    source_url: str,
+    media_type: MediaType,
+    max_bytes: int,
+    resolve_dns: bool = True,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> StagedMedia:
+    """Download, inspect, upload to R2/S3, and persist a StagedMedia row."""
+    temp_path: Path | None = None
+    try:
+        temp_path, content_type = await download_media_safely(
+            source_url=source_url,
+            media_type=media_type,
+            max_bytes=max_bytes,
+            resolve_dns=resolve_dns,
+            transport=transport,
+        )
+        metadata = inspect_media(temp_path, media_type, declared_mime=content_type)
+        media_id = uuid.uuid4()
+        ext = _guess_extension(metadata.mime_type, source_url, media_type)
+        r2_key = f"staged/{media_type.value}/{media_id}{ext}"
+        public_url = storage.upload_file(r2_key, temp_path, metadata.mime_type)
+
+        record = StagedMedia(
+            id=media_id,
+            r2_key=r2_key,
+            public_url=public_url,
+            media_type=metadata.media_type,
+            mime_type=metadata.mime_type,
+            file_size_bytes=metadata.file_size_bytes,
+            duration_seconds=metadata.duration_seconds,
+            width=metadata.width,
+            height=metadata.height,
+        )
+        session.add(record)
+        session.flush()
+        return record
+    except SSRFBlockedError:
+        raise
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)

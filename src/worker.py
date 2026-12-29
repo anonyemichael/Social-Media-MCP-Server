@@ -1,0 +1,372 @@
+"""Background worker: claims approved posts, refreshes tokens, caps rate, and publishes."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import signal
+import uuid
+from datetime import timedelta
+
+import httpx
+from sqlalchemy import func, select, update
+from sqlalchemy.orm import selectinload
+
+from src.adapters import get_adapter
+from src.adapters.base import (
+    PermanentPublishError,
+    TokenRefreshError,
+    TransientPublishError,
+    ensure_fresh_token,
+)
+from src.config import Settings, get_settings
+from src.db import (
+    AuditActor,
+    PostQueue,
+    QueueStatus,
+    SocialAccount,
+    get_session,
+    log_audit,
+    utcnow,
+)
+from src.security import TokenCipher
+from src.storage import S3R2Storage, StorageBackend
+
+logger = logging.getLogger("social_mcp.worker")
+
+
+def backoff_seconds(retry_count: int) -> int:
+    """Exponential backoff schedule: 30s, 120s, 480s..."""
+    return int(30 * (4 ** max(0, retry_count - 1)))
+
+
+def recover_stale_publishing(settings: Settings) -> int:
+    """Reset posts stuck in 'publishing' past PUBLISHING_STALE_MINUTES."""
+    cutoff = utcnow() - timedelta(minutes=settings.publishing_stale_minutes)
+    recovered = 0
+    with get_session() as session:
+        stale_posts = (
+            session.execute(
+                select(PostQueue).where(
+                    PostQueue.status == QueueStatus.PUBLISHING,
+                    PostQueue.updated_at <= cutoff,
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for post in stale_posts:
+            post.retry_count += 1
+            if post.retry_count <= settings.max_retries:
+                post.status = QueueStatus.APPROVED
+                post.scheduled_for_utc = utcnow() + timedelta(
+                    seconds=backoff_seconds(post.retry_count)
+                )
+                post.error_message = "Recovered from stale publishing lock; rescheduled."
+                action = "stale_lock_recovered"
+            else:
+                post.status = QueueStatus.FAILED
+                post.error_message = "Stuck in publishing state beyond max retries."
+                action = "stale_lock_failed"
+            log_audit(
+                session,
+                AuditActor.WORKER,
+                action,
+                queue_id=post.id,
+                details={"retry_count": post.retry_count},
+            )
+            recovered += 1
+    return recovered
+
+
+def claim_due_posts(batch_size: int = 10) -> list[uuid.UUID]:
+    """Atomically claim due approved posts by transitioning to 'publishing' and committing.
+
+    Uses FOR UPDATE SKIP LOCKED on PostgreSQL so multiple worker replicas never double-publish.
+    Never holds database locks across external network uploads/polling.
+    """
+    now = utcnow()
+    claimed_ids: list[uuid.UUID] = []
+    with get_session() as session:
+        dialect = session.get_bind().dialect.name
+        stmt = (
+            select(PostQueue)
+            .where(
+                PostQueue.status == QueueStatus.APPROVED,
+                PostQueue.scheduled_for_utc <= now,
+            )
+            .order_by(PostQueue.scheduled_for_utc.asc())
+            .limit(batch_size)
+        )
+        if dialect == "postgresql":
+            stmt = stmt.with_for_update(skip_locked=True)
+
+        candidates = session.execute(stmt).scalars().all()
+        for post in candidates:
+            if dialect == "postgresql":
+                post.status = QueueStatus.PUBLISHING
+                post.updated_at = now
+                claimed_ids.append(post.id)
+            else:
+                # Guarded atomic update fallback for SQLite unit tests
+                res = session.execute(
+                    update(PostQueue)
+                    .where(
+                        PostQueue.id == post.id,
+                        PostQueue.status == QueueStatus.APPROVED,
+                    )
+                    .values(status=QueueStatus.PUBLISHING, updated_at=now)
+                )
+                if res.rowcount == 1:
+                    claimed_ids.append(post.id)
+    return claimed_ids
+
+
+def _recent_publish_count(account_id: uuid.UUID) -> int:
+    window_start = utcnow() - timedelta(hours=1)
+    with get_session() as session:
+        count = session.execute(
+            select(func.count(PostQueue.id)).where(
+                PostQueue.account_id == account_id,
+                PostQueue.status == QueueStatus.PUBLISHED,
+                PostQueue.published_at >= window_start,
+            )
+        ).scalar_one()
+        return int(count)
+
+
+async def process_claimed_post(
+    post_id: uuid.UUID,
+    settings: Settings,
+    storage: StorageBackend,
+    cipher: TokenCipher | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> QueueStatus:
+    """Process a single post already claimed in 'publishing' status."""
+    with get_session() as session:
+        post = session.get(
+            PostQueue,
+            post_id,
+            options=[selectinload(PostQueue.account), selectinload(PostQueue.media)],
+        )
+        if not post:
+            return QueueStatus.FAILED
+        account: SocialAccount | None = post.account
+        media = post.media
+        if not account or not account.is_active:
+            post.status = QueueStatus.FAILED
+            post.error_message = "Associated social account is missing or inactive."
+            log_audit(session, AuditActor.WORKER, "publish_failed", queue_id=post.id)
+            return QueueStatus.FAILED
+        account_id = account.id
+        platform = account.platform
+
+    # Rate-limit safety cap per account
+    if _recent_publish_count(account_id) >= settings.max_posts_per_hour:
+        with get_session() as session:
+            post = session.get(PostQueue, post_id)
+            if post:
+                post.status = QueueStatus.APPROVED
+                post.scheduled_for_utc = utcnow() + timedelta(minutes=5)
+                post.error_message = (
+                    f"Deferred: account reached hourly safety cap "
+                    f"({settings.max_posts_per_hour}/hr)."
+                )
+                log_audit(
+                    session,
+                    AuditActor.WORKER,
+                    "rate_cap_deferred",
+                    queue_id=post.id,
+                    details={"max_posts_per_hour": settings.max_posts_per_hour},
+                )
+        return QueueStatus.APPROVED
+
+    adapter = get_adapter(platform, settings, transport=transport)
+    token_cipher = cipher or TokenCipher(settings.fernet_key)
+
+    try:
+        # Phase A: short DB transaction to load state and refresh token if expiring soon.
+        # Close the DB session BEFORE performing multi-minute network uploads/polling.
+        with get_session() as session:
+            post = session.get(
+                PostQueue,
+                post_id,
+                options=[selectinload(PostQueue.account), selectinload(PostQueue.media)],
+            )
+            assert post is not None
+            account = post.account
+            media = post.media
+            if settings.dry_run:
+                access_token = "dry-run-token"
+            else:
+                access_token = await ensure_fresh_token(
+                    session=session,
+                    account=account,
+                    cipher=token_cipher,
+                    adapter=adapter,
+                    dry_run=settings.dry_run,
+                )
+            session.expunge(post)
+            session.expunge(account)
+            if media is not None:
+                session.expunge(media)
+
+        # Phase B: network upload/polling with no DB connection held open.
+        result = await adapter.publish_or_dry_run(
+            access_token=access_token,
+            account=account,
+            post=post,
+            media=media,
+            storage=storage,
+        )
+
+        # Phase C: short DB transaction to record publication outcome.
+        with get_session() as session:
+            db_post = session.get(PostQueue, post_id)
+            if db_post:
+                db_post.status = QueueStatus.PUBLISHED
+                db_post.platform_post_id = result.platform_post_id
+                db_post.published_url = result.published_url
+                db_post.published_at = utcnow()
+                db_post.error_message = None
+                log_audit(
+                    session,
+                    AuditActor.WORKER,
+                    "post_published",
+                    queue_id=db_post.id,
+                    details={
+                        "platform": db_post.platform,
+                        "platform_post_id": result.platform_post_id,
+                        "published_url": result.published_url,
+                        "dry_run": settings.dry_run,
+                    },
+                )
+        return QueueStatus.PUBLISHED
+
+    except TransientPublishError as exc:
+        with get_session() as session:
+            post = session.get(PostQueue, post_id)
+            if not post:
+                return QueueStatus.FAILED
+            post.retry_count += 1
+            if post.retry_count <= settings.max_retries:
+                delay = backoff_seconds(post.retry_count)
+                post.status = QueueStatus.APPROVED
+                post.scheduled_for_utc = utcnow() + timedelta(seconds=delay)
+                post.error_message = (
+                    f"Transient error (retry {post.retry_count}/{settings.max_retries}): {exc}"
+                )
+                log_audit(
+                    session,
+                    AuditActor.WORKER,
+                    "publish_retry_scheduled",
+                    queue_id=post.id,
+                    details={"retry_count": post.retry_count, "delay_seconds": delay},
+                )
+                return QueueStatus.APPROVED
+            post.status = QueueStatus.FAILED
+            post.error_message = f"Exceeded max retries ({settings.max_retries}): {exc}"
+            log_audit(
+                session,
+                AuditActor.WORKER,
+                "publish_failed",
+                queue_id=post.id,
+                details={"reason": str(exc)[:300], "retry_count": post.retry_count},
+            )
+            return QueueStatus.FAILED
+
+    except (PermanentPublishError, TokenRefreshError) as exc:
+        with get_session() as session:
+            post = session.get(PostQueue, post_id)
+            if post:
+                post.status = QueueStatus.FAILED
+                post.error_message = str(exc)
+                log_audit(
+                    session,
+                    AuditActor.WORKER,
+                    "publish_failed",
+                    queue_id=post.id,
+                    details={"reason": str(exc)[:300]},
+                )
+        return QueueStatus.FAILED
+
+    except Exception as exc:
+        logger.exception("Unexpected error publishing post %s", post_id)
+        with get_session() as session:
+            post = session.get(PostQueue, post_id)
+            if post:
+                post.status = QueueStatus.FAILED
+                post.error_message = f"Unexpected worker error: {exc}"
+                log_audit(
+                    session,
+                    AuditActor.WORKER,
+                    "publish_failed",
+                    queue_id=post.id,
+                    details={"reason": str(exc)[:300]},
+                )
+        return QueueStatus.FAILED
+
+
+async def run_tick(
+    settings: Settings,
+    storage: StorageBackend,
+    cipher: TokenCipher | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> int:
+    """Execute one polling cycle: recover stale locks, claim due posts, process each."""
+    recover_stale_publishing(settings)
+    claimed = claim_due_posts()
+    for post_id in claimed:
+        await process_claimed_post(
+            post_id=post_id,
+            settings=settings,
+            storage=storage,
+            cipher=cipher,
+            transport=transport,
+        )
+    return len(claimed)
+
+
+async def run_worker_loop() -> None:
+    """Main long-running worker loop with graceful signal handling."""
+    settings = get_settings()
+    logging.basicConfig(
+        level=getattr(logging, settings.log_level.upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    storage = S3R2Storage(settings)
+    cipher = TokenCipher(settings.fernet_key) if settings.fernet_key else None
+    stop_event = asyncio.Event()
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(sig, stop_event.set)
+        except NotImplementedError:
+            # Windows event loops don't support add_signal_handler
+            signal.signal(sig, lambda *_: stop_event.set())
+
+    logger.info(
+        "Worker started (poll=%ss, dry_run=%s, max_posts_per_hour=%s)",
+        settings.worker_poll_seconds,
+        settings.dry_run,
+        settings.max_posts_per_hour,
+    )
+    while not stop_event.is_set():
+        try:
+            processed = await run_tick(settings=settings, storage=storage, cipher=cipher)
+            if processed:
+                logger.info("Processed %d queued post(s).", processed)
+        except Exception:
+            logger.exception("Error during worker poll tick.")
+
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=settings.worker_poll_seconds)
+        except TimeoutError:
+            continue
+
+    logger.info("Worker shut down cleanly.")
+
+
+if __name__ == "__main__":
+    asyncio.run(run_worker_loop())

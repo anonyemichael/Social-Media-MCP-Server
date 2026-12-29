@@ -1,0 +1,195 @@
+"""Abstract base adapter, exceptions, token refresh helper, and DRY_RUN publishing."""
+
+from __future__ import annotations
+
+import asyncio
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import httpx
+from sqlalchemy.orm import Session
+
+from src.config import Settings
+from src.db import Platform, PostQueue, SocialAccount, StagedMedia, ensure_utc, utcnow
+from src.security import TokenCipher
+from src.storage import StorageBackend
+
+
+class AdapterError(Exception):
+    """Base error raised by social platform adapters."""
+
+
+class PermanentPublishError(AdapterError):
+    """Non-retryable error (4xx validation/permission/media errors)."""
+
+
+class TransientPublishError(AdapterError):
+    """Retryable error (429 rate limits, 5xx upstream errors, timeouts)."""
+
+
+class TokenRefreshError(AdapterError):
+    """Raised when an access token cannot be refreshed and user re-auth is required."""
+
+
+@dataclass
+class RefreshedTokens:
+    access_token: str
+    refresh_token: str | None
+    expires_at: datetime
+
+
+@dataclass
+class AccountAuthResult:
+    platform_user_id: str
+    handle: str
+    access_token: str
+    refresh_token: str | None
+    expires_at: datetime
+    extra_metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class PublishResult:
+    platform_post_id: str
+    published_url: str | None
+    raw_response: dict[str, Any] = field(default_factory=dict)
+
+
+def raise_for_platform_response(resp: httpx.Response, context: str) -> None:
+    """Classify HTTP responses into TransientPublishError vs PermanentPublishError."""
+    if resp.status_code < 400:
+        return
+    body = resp.text[:500]
+    message = f"{context} failed (HTTP {resp.status_code}): {body}"
+    if resp.status_code == 429 or resp.status_code >= 500:
+        raise TransientPublishError(message)
+    raise PermanentPublishError(message)
+
+
+async def poll_until_ready(
+    check_fn: Callable[[], Awaitable[tuple[str, dict[str, Any]]]],
+    ready_states: set[str],
+    failed_states: set[str],
+    timeout_seconds: int = 300,
+    initial_delay: float = 2.0,
+    max_delay: float = 30.0,
+    context: str = "media processing",
+) -> dict[str, Any]:
+    """Poll an async platform processing endpoint with exponential backoff."""
+    deadline = asyncio.get_running_loop().time() + timeout_seconds
+    delay = initial_delay
+    while True:
+        state, payload = await check_fn()
+        if state in ready_states:
+            return payload
+        if state in failed_states:
+            raise PermanentPublishError(f"{context} failed with state={state!r}: {payload}")
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise TransientPublishError(
+                f"{context} timed out after {timeout_seconds}s (last state={state!r})."
+            )
+        await asyncio.sleep(min(delay, remaining))
+        delay = min(delay * 1.8, max_delay)
+
+
+class BaseSocialAdapter(ABC):
+    """Contract implemented by each social platform adapter."""
+
+    platform: Platform
+    scopes: tuple[str, ...] = ()
+
+    def __init__(
+        self,
+        settings: Settings,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.settings = settings
+        self._transport = transport
+
+    def _client(self, timeout: float = 60.0) -> httpx.AsyncClient:
+        return httpx.AsyncClient(timeout=httpx.Timeout(timeout), transport=self._transport)
+
+    @abstractmethod
+    def build_auth_url(self, state: str, code_challenge: str, redirect_uri: str) -> str:
+        """Return platform OAuth authorization URL."""
+
+    @abstractmethod
+    async def exchange_code(
+        self, code: str, code_verifier: str, redirect_uri: str
+    ) -> AccountAuthResult:
+        """Exchange OAuth authorization code for tokens and account profile info."""
+
+    @abstractmethod
+    async def refresh_access_token(self, refresh_token: str) -> RefreshedTokens:
+        """Refresh an expiring OAuth access token."""
+
+    @abstractmethod
+    async def publish(
+        self,
+        access_token: str,
+        account: SocialAccount,
+        post: PostQueue,
+        media: StagedMedia | None,
+        storage: StorageBackend,
+    ) -> PublishResult:
+        """Publish a post (and optional staged media) to the target platform."""
+
+    async def publish_or_dry_run(
+        self,
+        access_token: str,
+        account: SocialAccount,
+        post: PostQueue,
+        media: StagedMedia | None,
+        storage: StorageBackend,
+    ) -> PublishResult:
+        """Respect global DRY_RUN mode before invoking the real platform API."""
+        if self.settings.dry_run:
+            fake_id = f"dryrun_{self.platform.value}_{post.id.hex[:12]}"
+            return PublishResult(
+                platform_post_id=fake_id,
+                published_url=f"https://dry-run.local/{self.platform.value}/{fake_id}",
+                raw_response={"dry_run": True, "platform": self.platform.value},
+            )
+        return await self.publish(access_token, account, post, media, storage)
+
+
+async def ensure_fresh_token(
+    session: Session,
+    account: SocialAccount,
+    cipher: TokenCipher,
+    adapter: BaseSocialAdapter,
+    buffer_minutes: int = 5,
+    dry_run: bool = False,
+) -> str:
+    """Return a valid plaintext access token, refreshing atomically if expiring soon."""
+    expires_at = ensure_utc(account.token_expires_at)
+    threshold = utcnow() + timedelta(minutes=buffer_minutes)
+    if expires_at is not None and expires_at > threshold:
+        return cipher.decrypt(account.access_token_enc)
+
+    if dry_run:
+        return cipher.decrypt(account.access_token_enc)
+
+    refresh_token = cipher.decrypt_optional(account.refresh_token_enc)
+    if not refresh_token:
+        raise TokenRefreshError(
+            f"{account.platform.value} token expired and no refresh token is stored "
+            f"for {account.handle}."
+        )
+
+    refreshed = await adapter.refresh_access_token(refresh_token)
+    account.access_token_enc = cipher.encrypt(refreshed.access_token)
+    if refreshed.refresh_token:
+        account.refresh_token_enc = cipher.encrypt(refreshed.refresh_token)
+    account.token_expires_at = (
+        refreshed.expires_at
+        if refreshed.expires_at.tzinfo is not None
+        else refreshed.expires_at.replace(tzinfo=UTC)
+    )
+    session.add(account)
+    session.commit()
+    return refreshed.access_token

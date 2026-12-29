@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}Dashboard — Social MCP Queue{% endblock %}
+{% block header_actions %}
+<form method="post" action="/logout" style="margin:0;">
+  <button class="btn btn-ghost" type="submit">Log out</button>
+</form>
+{% endblock %}
+{% block content %}
+{% if connected_msg %}
+<div class="card" style="border-color: var(--ok);">Connected account for <strong>{{ connected_msg }}</strong>.</div>
+{% endif %}
+{% if error_msg %}
+<div class="card" style="border-color: var(--err);">Error: <strong>{{ error_msg }}</strong></div>
+{% endif %}
+
+<section class="card">
+  <h3 style="margin-top:0;">Connected Social Accounts</h3>
+  <div class="row" style="margin-bottom:0.75rem;">
+    {% for a in accounts %}
+    <div style="background: var(--bg); border:1px solid var(--border); padding:0.5rem 0.75rem; border-radius:8px;">
+      <strong>{{ a.platform }}</strong> · {{ a.handle }}
+      <span class="badge {% if a.token_health == 'ok' %}badge-ok{% elif a.token_health == 'expiring_soon' %}badge-warn{% else %}badge-err{% endif %}">
+        {{ a.token_health }}
+      </span>
+    </div>
+    {% else %}
+    <span class="muted">No accounts connected yet.</span>
+    {% endfor %}
+  </div>
+  <div class="row">
+    <span class="muted">Connect:</span>
+    {% for p in platforms %}
+    <a class="btn btn-ghost" href="/connect/{{ p }}">+ {{ p|capitalize }}</a>
+    {% endfor %}
+  </div>
+</section>
+
+<nav class="tabs">
+  {% for st in statuses %}
+  <a class="tab {% if st == active_status %}active{% endif %}" href="/dashboard?status={{ st }}">
+    {{ st.replace("_", " ") }}
+  </a>
+  {% endfor %}
+</nav>
+
+<section id="queue-list">
+  {% for post in posts %}
+    {% include "_post_card.html" %}
+  {% else %}
+    <div class="card muted">No posts in <strong>{{ active_status }}</strong>.</div>
+  {% endfor %}
+</section>
+{% endblock %}

@@ -1,0 +1,112 @@
+"""Tests for FastAPI gateway: health, RFC 9728 metadata, /mcp auth challenge, dashboard & CSRF."""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime, timedelta
+
+from fastapi.testclient import TestClient
+
+from src.db import Platform, SocialAccount
+from src.mcp_server import queue_post_for_review
+from src.web_app import create_app
+
+
+def _extract_csrf(html: str) -> str:
+    match = re.search(r'name="csrf_token" value="([^"]+)"', html)
+    assert match is not None, "CSRF token missing in dashboard HTML"
+    return match.group(1)
+
+
+def test_health_metadata_and_mcp_401_challenge(test_settings: object) -> None:
+    app = create_app()
+    with TestClient(app) as client:
+        health = client.get("/health")
+        assert health.status_code == 200
+        assert health.json()["status"] == "ok"
+        assert health.json()["dry_run"] is True
+
+        meta = client.get("/.well-known/oauth-protected-resource")
+        assert meta.status_code == 200
+        body = meta.json()
+        assert body["resource"] == "https://example.com/mcp"
+        assert body["authorization_servers"] == ["https://idp.example.com"]
+
+        unauth = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert unauth.status_code == 401
+        assert "resource_metadata=" in unauth.headers.get("www-authenticate", "")
+
+
+def test_mcp_no_trailing_slash_returns_200(test_settings: object, monkeypatch: object) -> None:
+    from src.config import get_settings
+
+    monkeypatch.setenv("AUTH_DISABLED", "true")  # type: ignore[attr-defined]
+    get_settings.cache_clear()
+    app = create_app()
+    with TestClient(app) as client:
+        resp = client.post(
+            "/mcp",
+            headers={
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            },
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+            follow_redirects=False,
+        )
+        assert resp.status_code == 200
+        assert "list_connected_handles" in resp.text
+        assert "approve_or_reject_post" in resp.text
+
+
+def test_dashboard_login_csrf_and_approve_flow(
+    seeded_accounts: dict[Platform, SocialAccount],
+) -> None:
+    x_id = str(seeded_accounts[Platform.X].id)
+    future_iso = (datetime.now(UTC) + timedelta(hours=2)).isoformat().replace("+00:00", "Z")
+    queued = queue_post_for_review(
+        account_id=x_id, caption="Ship day!", scheduled_for_iso=future_iso
+    )
+    queue_id = queued["queue_id"]
+
+    app = create_app()
+    with TestClient(app) as client:
+        # Unauthenticated dashboard redirects to /login
+        redir = client.get("/dashboard", follow_redirects=False)
+        assert redir.status_code == 303
+        assert redir.headers["location"] == "/login"
+
+        # Bad admin token returns 401
+        bad_login = client.post("/login", data={"admin_token": "wrong"}, follow_redirects=False)
+        assert bad_login.status_code == 401
+
+        # Valid login sets session cookie
+        good_login = client.post(
+            "/login", data={"admin_token": "test-admin-secret-token"}, follow_redirects=False
+        )
+        assert good_login.status_code == 303
+        assert good_login.headers["location"] == "/dashboard"
+
+        dash = client.get("/dashboard?status=pending_review")
+        assert dash.status_code == 200
+        assert "Ship day!" in dash.text
+        csrf = _extract_csrf(dash.text)
+
+        # Missing/bad CSRF rejected
+        bad_csrf = client.post(
+            f"/dashboard/posts/{queue_id}/approve",
+            data={"csrf_token": "bad-token"},
+        )
+        assert bad_csrf.status_code == 403
+
+        # Valid approve returns HTMX card partial with approved badge
+        ok_approve = client.post(
+            f"/dashboard/posts/{queue_id}/approve",
+            data={"csrf_token": csrf},
+        )
+        assert ok_approve.status_code == 200
+        assert "approved" in ok_approve.text
+
+        audit_resp = client.get(f"/dashboard/posts/{queue_id}/audit")
+        assert audit_resp.status_code == 200
+        assert "web_admin" in audit_resp.text
+        assert "post_approved" in audit_resp.text

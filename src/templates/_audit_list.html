@@ -1,0 +1,13 @@
+{% if logs %}
+<div style="background: var(--bg); border:1px solid var(--border); border-radius:6px; padding:0.5rem; font-size:0.8rem;">
+  {% for entry in logs %}
+  <div style="padding:0.25rem 0; border-bottom:1px solid var(--border);">
+    <strong>{{ entry.actor }}</strong> · {{ entry.action }}
+    <span class="muted">({{ entry.created_at }})</span>
+    {% if entry.details %}<span class="muted">{{ entry.details }}</span>{% endif %}
+  </div>
+  {% endfor %}
+</div>
+{% else %}
+<div class="muted">No audit entries recorded.</div>
+{% endif %}

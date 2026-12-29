@@ -1,0 +1,157 @@
+"""Tests for background worker: claiming, DRY_RUN, retries, rate cap, and stale recovery."""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+import httpx
+import pytest
+import respx
+
+from src.config import Settings
+from src.db import Platform, PostQueue, QueueStatus, SocialAccount, ensure_utc, get_session, utcnow
+from src.security import TokenCipher
+from src.worker import recover_stale_publishing, run_tick
+from tests.conftest import FakeStorage
+
+
+def _insert_post(
+    account: SocialAccount,
+    status: QueueStatus = QueueStatus.APPROVED,
+    scheduled_delta: timedelta = timedelta(seconds=-5),
+    caption: str = "Automated post",
+    retry_count: int = 0,
+    updated_delta: timedelta = timedelta(seconds=0),
+) -> PostQueue:
+    now = utcnow()
+    with get_session() as session:
+        post = PostQueue(
+            account_id=account.id,
+            platform=account.platform.value,
+            caption=caption,
+            scheduled_for_utc=now + scheduled_delta,
+            status=status,
+            retry_count=retry_count,
+            updated_at=now + updated_delta,
+        )
+        session.add(post)
+        session.flush()
+        return post
+
+
+@pytest.mark.asyncio
+async def test_worker_dry_run_publishes_only_due_approved_posts(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    fake_storage: FakeStorage,
+    cipher: TokenCipher,
+) -> None:
+    x_acct = seeded_accounts[Platform.X]
+    due = _insert_post(x_acct, status=QueueStatus.APPROVED, scheduled_delta=timedelta(seconds=-10))
+    pending = _insert_post(
+        x_acct, status=QueueStatus.PENDING_REVIEW, scheduled_delta=timedelta(seconds=-10)
+    )
+    future = _insert_post(
+        x_acct, status=QueueStatus.APPROVED, scheduled_delta=timedelta(hours=2)
+    )
+
+    processed = await run_tick(test_settings, fake_storage, cipher=cipher)
+    assert processed == 1
+
+    with get_session() as session:
+        db_due = session.get(PostQueue, due.id)
+        db_pending = session.get(PostQueue, pending.id)
+        db_future = session.get(PostQueue, future.id)
+        assert db_due is not None and db_due.status == QueueStatus.PUBLISHED
+        assert db_due.platform_post_id is not None
+        assert db_due.platform_post_id.startswith("dryrun_x_")
+        assert db_pending is not None and db_pending.status == QueueStatus.PENDING_REVIEW
+        assert db_future is not None and db_future.status == QueueStatus.APPROVED
+
+
+@pytest.mark.asyncio
+async def test_worker_transient_retry_and_permanent_failure(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    fake_storage: FakeStorage,
+    cipher: TokenCipher,
+) -> None:
+    live_settings = test_settings.model_copy(update={"dry_run": False, "max_retries": 2})
+    x_acct = seeded_accounts[Platform.X]
+
+    # 429 -> schedules retry with backoff
+    retry_post = _insert_post(x_acct, status=QueueStatus.APPROVED)
+    with respx.mock:
+        respx.post("https://api.x.com/2/tweets").mock(
+            return_value=httpx.Response(429, text="rate limited")
+        )
+        await run_tick(live_settings, fake_storage, cipher=cipher)
+
+    with get_session() as session:
+        db_retry = session.get(PostQueue, retry_post.id)
+        assert db_retry is not None
+        assert db_retry.status == QueueStatus.APPROVED
+        assert db_retry.retry_count == 1
+        sched = ensure_utc(db_retry.scheduled_for_utc)
+        assert sched is not None and sched > utcnow()
+
+    # 403 -> immediately failed without retrying
+    perm_post = _insert_post(x_acct, status=QueueStatus.APPROVED)
+    with respx.mock:
+        respx.post("https://api.x.com/2/tweets").mock(
+            return_value=httpx.Response(403, text="forbidden")
+        )
+        await run_tick(live_settings, fake_storage, cipher=cipher)
+
+    with get_session() as session:
+        db_perm = session.get(PostQueue, perm_post.id)
+        assert db_perm is not None
+        assert db_perm.status == QueueStatus.FAILED
+        assert "403" in (db_perm.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_worker_rate_cap_defers_and_stale_recovery(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    fake_storage: FakeStorage,
+    cipher: TokenCipher,
+) -> None:
+    capped_settings = test_settings.model_copy(update={"max_posts_per_hour": 1})
+    x_acct = seeded_accounts[Platform.X]
+
+    # Already 1 published post in the past hour
+    with get_session() as session:
+        session.add(
+            PostQueue(
+                account_id=x_acct.id,
+                platform="x",
+                caption="Already sent",
+                scheduled_for_utc=utcnow() - timedelta(minutes=20),
+                status=QueueStatus.PUBLISHED,
+                published_at=utcnow() - timedelta(minutes=10),
+            )
+        )
+
+    deferred = _insert_post(x_acct, status=QueueStatus.APPROVED)
+    await run_tick(capped_settings, fake_storage, cipher=cipher)
+    with get_session() as session:
+        db_def = session.get(PostQueue, deferred.id)
+        assert db_def is not None
+        assert db_def.status == QueueStatus.APPROVED
+        assert db_def.retry_count == 0
+        assert "hourly safety cap" in (db_def.error_message or "")
+
+    # Stale publishing lock recovery
+    stale = _insert_post(
+        x_acct,
+        status=QueueStatus.PUBLISHING,
+        updated_delta=timedelta(minutes=-30),
+    )
+    recovered = recover_stale_publishing(test_settings)
+    assert recovered == 1
+    with get_session() as session:
+        db_stale = session.get(PostQueue, stale.id)
+        assert db_stale is not None
+        assert db_stale.status == QueueStatus.APPROVED
+        assert db_stale.retry_count == 1

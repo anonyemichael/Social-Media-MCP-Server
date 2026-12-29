@@ -1,0 +1,645 @@
+"""FastAPI gateway: MCP (/mcp), OAuth 2.1 auth, social OAuth callbacks, and HTMX dashboard."""
+
+from __future__ import annotations
+
+import logging
+import secrets
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.templating import Jinja2Templates
+from mcp.server.transport_security import TransportSecuritySettings
+from sqlalchemy import select, text
+from sqlalchemy.orm import selectinload
+
+from src.adapters import get_adapter
+from src.adapters.base import AdapterError
+from src.config import Settings, get_settings
+from src.db import (
+    AuditActor,
+    AuditLog,
+    Platform,
+    PostQueue,
+    QueueStatus,
+    SocialAccount,
+    ensure_utc,
+    get_engine,
+    get_session,
+    log_audit,
+    utcnow,
+)
+from src.mcp_server import mcp
+from src.security import (
+    AuthError,
+    OAuthJWTVerifier,
+    TokenCipher,
+    build_www_authenticate_header,
+    generate_pkce_pair,
+    sign_payload,
+    verify_admin_token,
+    verify_signed_payload,
+)
+from src.validators import validate_post_content
+
+TEMPLATES_DIR = Path(__file__).parent / "templates"
+templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
+
+SESSION_COOKIE_NAME = "social_mcp_admin"
+OAUTH_STATE_COOKIE_NAME = "social_mcp_oauth_state"
+logger = logging.getLogger("social_mcp.web_app")
+
+
+def _parse_queue_uuid(raw: str) -> uuid.UUID:
+    try:
+        return uuid.UUID(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid queue_id UUID: {raw!r}") from exc
+
+_jwt_verifier_override: OAuthJWTVerifier | None = None
+
+
+def set_jwt_verifier_override(verifier: OAuthJWTVerifier | None) -> None:
+    """Allow tests to inject a custom OAuthJWTVerifier."""
+    global _jwt_verifier_override
+    _jwt_verifier_override = verifier
+
+
+def _get_jwt_verifier(settings: Settings) -> OAuthJWTVerifier:
+    if _jwt_verifier_override is not None:
+        return _jwt_verifier_override
+    return OAuthJWTVerifier.from_settings(settings)
+
+
+def _token_health(expires_at: datetime) -> str:
+    exp = ensure_utc(expires_at)
+    now = utcnow()
+    if exp is None or exp <= now:
+        return "expired"
+    if exp <= now + timedelta(hours=24):
+        return "expiring_soon"
+    return "ok"
+
+
+def _get_admin_session(request: Request) -> dict[str, Any] | None:
+    settings = get_settings()
+    token = request.cookies.get(SESSION_COOKIE_NAME)
+    if not token:
+        return None
+    return verify_signed_payload(token, settings.session_secret)
+
+
+def require_admin(request: Request) -> dict[str, Any]:
+    session_data = _get_admin_session(request)
+    if not session_data or session_data.get("role") != "admin":
+        raise HTTPException(
+            status_code=303,
+            detail="Login required",
+            headers={"Location": "/login"},
+        )
+    return session_data
+
+
+def _verify_csrf(admin_session: dict[str, Any], csrf_token: str) -> None:
+    expected = str(admin_session.get("csrf", ""))
+    if not expected or not secrets.compare_digest(expected, csrf_token or ""):
+        raise HTTPException(status_code=403, detail="Invalid CSRF token.")
+
+
+def _serialize_post(post: PostQueue) -> dict[str, Any]:
+    sched = ensure_utc(post.scheduled_for_utc)
+    pub = ensure_utc(post.published_at)
+    return {
+        "id": str(post.id),
+        "platform": post.platform,
+        "handle": post.account.handle if post.account else "",
+        "title": post.title,
+        "caption": post.caption,
+        "media_url": post.media.public_url if post.media else None,
+        "media_type": post.media.media_type.value if post.media else None,
+        "scheduled_for_utc": sched.isoformat(timespec="minutes") if sched else "",
+        "scheduled_input": sched.strftime("%Y-%m-%dT%H:%M") if sched else "",
+        "status": post.status.value,
+        "retry_count": post.retry_count,
+        "platform_post_id": post.platform_post_id,
+        "published_url": post.published_url,
+        "published_at": pub.isoformat(timespec="minutes") if pub else None,
+        "error_message": post.error_message,
+    }
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+
+    # Ensure MCPServer accepts requests behind Caddy / public domain without 421 errors.
+    # Create the ASGI app first so mcp.session_manager is initialized before lifespan runs.
+    security_settings = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=settings.allowed_hosts,
+    )
+    mcp_app = mcp.streamable_http_app(
+        streamable_http_path="/",
+        stateless_http=True,
+        transport_security=security_settings,
+    )
+
+    @asynccontextmanager
+    async def app_lifespan(_: FastAPI) -> AsyncIterator[None]:
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(mcp.session_manager.run())
+            yield
+
+    app = FastAPI(
+        title="Multi-Platform Social Media MCP Server",
+        version="0.1.0",
+        lifespan=app_lifespan,
+    )
+
+    @app.middleware("http")
+    async def mcp_oauth_middleware(request: Request, call_next: Any) -> Response:
+        if request.url.path == "/mcp" or request.url.path.startswith("/mcp/"):
+            current_settings = get_settings()
+            if not current_settings.auth_disabled:
+                auth_header = request.headers.get("authorization", "")
+                if not auth_header.lower().startswith("bearer "):
+                    return JSONResponse(
+                        status_code=401,
+                        content={
+                            "error": "unauthorized",
+                            "error_description": "Missing Bearer token.",
+                        },
+                        headers={
+                            "WWW-Authenticate": build_www_authenticate_header(
+                                current_settings.resource_metadata_url
+                            )
+                        },
+                    )
+                token = auth_header.split(" ", 1)[1].strip()
+                verifier = _get_jwt_verifier(current_settings)
+                try:
+                    claims = await verifier.verify_token(token)
+                    request.state.oauth_claims = claims
+                except AuthError as exc:
+                    return JSONResponse(
+                        status_code=401,
+                        content={"error": "invalid_token", "error_description": str(exc)},
+                        headers={
+                            "WWW-Authenticate": build_www_authenticate_header(
+                                current_settings.resource_metadata_url, error=str(exc)
+                            )
+                        },
+                    )
+            # Avoid Starlette Mount 307 redirect when clients POST to /mcp without trailing slash
+            if request.url.path == "/mcp":
+                request.scope["path"] = "/mcp/"
+        return await call_next(request)
+
+    # --- Public Health & OAuth 2.1 Protected Resource Metadata (RFC 9728) ---
+
+    @app.get("/")
+    async def root() -> RedirectResponse:
+        return RedirectResponse(url="/dashboard", status_code=302)
+
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        current_settings = get_settings()
+        db_ok = True
+        try:
+            with get_engine().connect() as conn:
+                conn.execute(text("SELECT 1"))
+        except Exception:
+            db_ok = False
+        status_code = "ok" if db_ok else "degraded"
+        return {
+            "status": status_code,
+            "database": db_ok,
+            "dry_run": current_settings.dry_run,
+            "auth_enabled": not current_settings.auth_disabled,
+        }
+
+    @app.get("/.well-known/oauth-protected-resource")
+    async def oauth_protected_resource() -> dict[str, Any]:
+        current_settings = get_settings()
+        scopes = (
+            [current_settings.oauth_required_scope]
+            if current_settings.oauth_required_scope
+            else []
+        )
+        return {
+            "resource": current_settings.mcp_resource_url,
+            "authorization_servers": [current_settings.oauth_issuer_url.rstrip("/")]
+            if current_settings.oauth_issuer_url
+            else [],
+            "bearer_methods_supported": ["header"],
+            "scopes_supported": scopes,
+        }
+
+    # --- Admin Authentication ---
+
+    @app.get("/login", response_class=HTMLResponse)
+    async def login_page(request: Request) -> Response:
+        if _get_admin_session(request):
+            return RedirectResponse(url="/dashboard", status_code=303)
+        return templates.TemplateResponse(request, "login.html", {"error": None})
+
+    @app.post("/login", response_class=HTMLResponse)
+    async def login_submit(request: Request, admin_token: str = Form(...)) -> Response:
+        current_settings = get_settings()
+        if not verify_admin_token(admin_token, current_settings.dashboard_admin_token):
+            return templates.TemplateResponse(
+                request,
+                "login.html",
+                {"error": "Invalid admin token."},
+                status_code=401,
+            )
+        csrf = secrets.token_urlsafe(24)
+        cookie_val = sign_payload(
+            {"role": "admin", "csrf": csrf},
+            secret=current_settings.session_secret,
+            ttl_seconds=86400,
+        )
+        resp = RedirectResponse(url="/dashboard", status_code=303)
+        resp.set_cookie(
+            SESSION_COOKIE_NAME,
+            cookie_val,
+            httponly=True,
+            samesite="lax",
+            secure=current_settings.cookie_secure,
+            max_age=86400,
+        )
+        return resp
+
+    @app.post("/logout")
+    async def logout() -> RedirectResponse:
+        resp = RedirectResponse(url="/login", status_code=303)
+        resp.delete_cookie(SESSION_COOKIE_NAME)
+        return resp
+
+    # --- HTMX Review Dashboard ---
+
+    @app.get("/dashboard", response_class=HTMLResponse)
+    async def dashboard(
+        request: Request,
+        status: str = Query(default="pending_review"),
+        connected: str | None = Query(default=None),
+        error: str | None = Query(default=None),
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> Response:
+        current_settings = get_settings()
+        try:
+            active_status = QueueStatus(status.lower())
+        except ValueError:
+            active_status = QueueStatus.PENDING_REVIEW
+
+        with get_session() as session:
+            accounts = (
+                session.execute(
+                    select(SocialAccount).order_by(SocialAccount.platform, SocialAccount.handle)
+                )
+                .scalars()
+                .all()
+            )
+            posts = (
+                session.execute(
+                    select(PostQueue)
+                    .options(selectinload(PostQueue.account), selectinload(PostQueue.media))
+                    .where(PostQueue.status == active_status)
+                    .order_by(PostQueue.scheduled_for_utc.asc())
+                    .limit(100)
+                )
+                .scalars()
+                .all()
+            )
+            account_cards = [
+                {
+                    "id": str(a.id),
+                    "platform": a.platform.value,
+                    "handle": a.handle,
+                    "token_health": _token_health(a.token_expires_at),
+                    "is_active": a.is_active,
+                }
+                for a in accounts
+            ]
+            post_cards = [_serialize_post(p) for p in posts]
+
+        return templates.TemplateResponse(
+            request,
+            "dashboard.html",
+            {
+                "active_status": active_status.value,
+                "statuses": [s.value for s in QueueStatus],
+                "platforms": [p.value for p in Platform],
+                "accounts": account_cards,
+                "posts": post_cards,
+                "csrf_token": admin["csrf"],
+                "dry_run": current_settings.dry_run,
+                "connected_msg": connected,
+                "error_msg": error,
+            },
+        )
+
+    @app.post("/dashboard/posts/{queue_id}/approve", response_class=HTMLResponse)
+    async def dashboard_approve(
+        request: Request,
+        queue_id: str,
+        csrf_token: str = Form(...),
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> Response:
+        _verify_csrf(admin, csrf_token)
+        with get_session() as session:
+            post = session.get(
+                PostQueue,
+                _parse_queue_uuid(queue_id),
+                options=[selectinload(PostQueue.account), selectinload(PostQueue.media)],
+            )
+            if not post:
+                raise HTTPException(status_code=404, detail="Post not found.")
+            if post.status != QueueStatus.PENDING_REVIEW:
+                raise HTTPException(
+                    status_code=409, detail=f"Cannot approve post in status {post.status.value}."
+                )
+            post.status = QueueStatus.APPROVED
+            log_audit(
+                session,
+                AuditActor.WEB_ADMIN,
+                "post_approved",
+                queue_id=post.id,
+                details={"new_status": post.status.value},
+            )
+            card = _serialize_post(post)
+        return templates.TemplateResponse(
+            request, "_post_card.html", {"post": card, "csrf_token": admin["csrf"]}
+        )
+
+    @app.post("/dashboard/posts/{queue_id}/reject", response_class=HTMLResponse)
+    async def dashboard_reject(
+        request: Request,
+        queue_id: str,
+        csrf_token: str = Form(...),
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> Response:
+        _verify_csrf(admin, csrf_token)
+        with get_session() as session:
+            post = session.get(
+                PostQueue,
+                _parse_queue_uuid(queue_id),
+                options=[selectinload(PostQueue.account), selectinload(PostQueue.media)],
+            )
+            if not post:
+                raise HTTPException(status_code=404, detail="Post not found.")
+            if post.status not in {QueueStatus.PENDING_REVIEW, QueueStatus.APPROVED}:
+                raise HTTPException(
+                    status_code=409, detail=f"Cannot reject post in status {post.status.value}."
+                )
+            post.status = QueueStatus.REJECTED
+            log_audit(
+                session,
+                AuditActor.WEB_ADMIN,
+                "post_rejected",
+                queue_id=post.id,
+                details={"new_status": post.status.value},
+            )
+            card = _serialize_post(post)
+        return templates.TemplateResponse(
+            request, "_post_card.html", {"post": card, "csrf_token": admin["csrf"]}
+        )
+
+    @app.post("/dashboard/posts/{queue_id}/retry", response_class=HTMLResponse)
+    async def dashboard_retry(
+        request: Request,
+        queue_id: str,
+        csrf_token: str = Form(...),
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> Response:
+        _verify_csrf(admin, csrf_token)
+        with get_session() as session:
+            post = session.get(
+                PostQueue,
+                _parse_queue_uuid(queue_id),
+                options=[selectinload(PostQueue.account), selectinload(PostQueue.media)],
+            )
+            if not post:
+                raise HTTPException(status_code=404, detail="Post not found.")
+            if post.status != QueueStatus.FAILED:
+                raise HTTPException(status_code=409, detail="Only failed posts can be retried.")
+            post.status = QueueStatus.APPROVED
+            post.retry_count = 0
+            post.error_message = None
+            post.scheduled_for_utc = utcnow()
+            log_audit(session, AuditActor.WEB_ADMIN, "post_retried", queue_id=post.id)
+            card = _serialize_post(post)
+        return templates.TemplateResponse(
+            request, "_post_card.html", {"post": card, "csrf_token": admin["csrf"]}
+        )
+
+    @app.post("/dashboard/posts/{queue_id}/edit", response_class=HTMLResponse)
+    async def dashboard_edit(
+        request: Request,
+        queue_id: str,
+        csrf_token: str = Form(...),
+        caption: str = Form(...),
+        title: str = Form(default=""),
+        scheduled_for_utc: str = Form(default=""),
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> Response:
+        _verify_csrf(admin, csrf_token)
+        with get_session() as session:
+            post = session.get(
+                PostQueue,
+                _parse_queue_uuid(queue_id),
+                options=[selectinload(PostQueue.account), selectinload(PostQueue.media)],
+            )
+            if not post:
+                raise HTTPException(status_code=404, detail="Post not found.")
+            if post.status not in {QueueStatus.PENDING_REVIEW, QueueStatus.APPROVED}:
+                raise HTTPException(
+                    status_code=409, detail=f"Cannot edit post in status {post.status.value}."
+                )
+            new_title = title.strip() or None
+            validation = validate_post_content(
+                platform=post.platform,
+                caption=caption,
+                media=post.media,
+                title=new_title,
+            )
+            if not validation.valid:
+                raise HTTPException(status_code=400, detail="; ".join(validation.errors))
+            post.caption = caption
+            post.title = new_title
+            if scheduled_for_utc.strip():
+                dt = datetime.fromisoformat(scheduled_for_utc.strip().replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=UTC)
+                post.scheduled_for_utc = dt.astimezone(UTC)
+            log_audit(
+                session,
+                AuditActor.WEB_ADMIN,
+                "edit_queued_post",
+                queue_id=post.id,
+                details={"caption_length": len(caption), "title": post.title},
+            )
+            card = _serialize_post(post)
+        return templates.TemplateResponse(
+            request, "_post_card.html", {"post": card, "csrf_token": admin["csrf"]}
+        )
+
+    @app.get("/dashboard/posts/{queue_id}/audit", response_class=HTMLResponse)
+    async def dashboard_audit(
+        request: Request,
+        queue_id: str,
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> Response:
+        del admin
+        with get_session() as session:
+            logs = (
+                session.execute(
+                    select(AuditLog)
+                    .where(AuditLog.queue_id == _parse_queue_uuid(queue_id))
+                    .order_by(AuditLog.created_at.desc())
+                    .limit(25)
+                )
+                .scalars()
+                .all()
+            )
+            items = [
+                {
+                    "actor": entry.actor,
+                    "action": entry.action,
+                    "details": entry.details,
+                    "created_at": ensure_utc(entry.created_at).isoformat(timespec="seconds")
+                    if entry.created_at
+                    else "",
+                }
+                for entry in logs
+            ]
+        return templates.TemplateResponse(request, "_audit_list.html", {"logs": items})
+
+    # --- Social Platform OAuth 2.0 Connect Flows ---
+
+    @app.get("/connect/{platform}")
+    async def connect_platform(
+        platform: str,
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> RedirectResponse:
+        del admin
+        current_settings = get_settings()
+        try:
+            plat = Platform(platform.lower())
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=f"Unknown platform: {platform}") from exc
+
+        adapter = get_adapter(plat, current_settings)
+        verifier, challenge = generate_pkce_pair()
+        nonce = secrets.token_urlsafe(16)
+        state = sign_payload(
+            {"platform": plat.value, "verifier": verifier, "nonce": nonce},
+            secret=current_settings.session_secret,
+            ttl_seconds=600,
+        )
+        redirect_uri = current_settings.oauth_callback_url(plat.value)
+        auth_url = adapter.build_auth_url(
+            state=state, code_challenge=challenge, redirect_uri=redirect_uri
+        )
+        resp = RedirectResponse(url=auth_url, status_code=302)
+        resp.set_cookie(
+            OAUTH_STATE_COOKIE_NAME,
+            state,
+            httponly=True,
+            samesite="lax",
+            secure=current_settings.cookie_secure,
+            max_age=600,
+        )
+        return resp
+
+    @app.get("/connect/{platform}/callback")
+    async def connect_platform_callback(
+        request: Request,
+        platform: str,
+        code: str = Query(default=""),
+        state: str = Query(default=""),
+        error: str | None = Query(default=None),
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> RedirectResponse:
+        del admin
+        current_settings = get_settings()
+        if error:
+            return RedirectResponse(url=f"/dashboard?error={error}", status_code=303)
+        try:
+            plat = Platform(platform.lower())
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=f"Unknown platform: {platform}") from exc
+
+        state_cookie = request.cookies.get(OAUTH_STATE_COOKIE_NAME, "")
+        if not state or not state_cookie or not secrets.compare_digest(state, state_cookie):
+            return RedirectResponse(url="/dashboard?error=invalid_oauth_state", status_code=303)
+
+        state_data = verify_signed_payload(state, current_settings.session_secret)
+        if not state_data or state_data.get("platform") != plat.value:
+            return RedirectResponse(url="/dashboard?error=expired_oauth_state", status_code=303)
+
+        adapter = get_adapter(plat, current_settings)
+        redirect_uri = current_settings.oauth_callback_url(plat.value)
+        try:
+            auth_result = await adapter.exchange_code(
+                code=code,
+                code_verifier=str(state_data["verifier"]),
+                redirect_uri=redirect_uri,
+            )
+        except AdapterError as exc:
+            logger.warning("OAuth callback failed for %s: %s", plat.value, exc)
+            return RedirectResponse(
+                url=f"/dashboard?error={plat.value}_oauth_failed", status_code=303
+            )
+
+        cipher = TokenCipher(current_settings.fernet_key)
+        with get_session() as session:
+            existing = session.execute(
+                select(SocialAccount).where(
+                    SocialAccount.platform == plat,
+                    SocialAccount.platform_user_id == auth_result.platform_user_id,
+                )
+            ).scalar_one_or_none()
+            if existing:
+                existing.handle = auth_result.handle
+                existing.access_token_enc = cipher.encrypt(auth_result.access_token)
+                if auth_result.refresh_token:
+                    existing.refresh_token_enc = cipher.encrypt(auth_result.refresh_token)
+                existing.token_expires_at = auth_result.expires_at
+                existing.is_active = True
+                if auth_result.extra_metadata:
+                    existing.extra_metadata = auth_result.extra_metadata
+            else:
+                account = SocialAccount(
+                    platform=plat,
+                    platform_user_id=auth_result.platform_user_id,
+                    handle=auth_result.handle,
+                    access_token_enc=cipher.encrypt(auth_result.access_token),
+                    refresh_token_enc=cipher.encrypt_optional(auth_result.refresh_token),
+                    token_expires_at=auth_result.expires_at,
+                    is_active=True,
+                    extra_metadata=auth_result.extra_metadata or None,
+                )
+                session.add(account)
+
+            log_audit(
+                session,
+                AuditActor.WEB_ADMIN,
+                "account_connected",
+                details={"platform": plat.value, "handle": auth_result.handle},
+            )
+
+        resp = RedirectResponse(url=f"/dashboard?connected={plat.value}", status_code=303)
+        resp.delete_cookie(OAUTH_STATE_COOKIE_NAME)
+        return resp
+
+    # Mount MCP Streamable HTTP app
+    app.mount("/mcp", mcp_app)
+    return app
+
+
+app = create_app()
