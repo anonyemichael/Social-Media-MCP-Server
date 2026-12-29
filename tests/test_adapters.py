@@ -8,6 +8,7 @@ import httpx
 import pytest
 import respx
 
+from src.adapters.base import PermanentPublishError, TransientPublishError, raise_for_platform_response
 from src.adapters.instagram import InstagramAdapter
 from src.adapters.linkedin import LinkedInAdapter
 from src.adapters.tiktok import TikTokAdapter
@@ -210,3 +211,16 @@ async def test_linkedin_headers_image_and_post(
     assert seen_headers["linkedin-version"] == test_settings.linkedin_api_version
     assert seen_headers["x-restli-protocol-version"] == "2.0.0"
     assert res.platform_post_id == "urn:li:share:555"
+
+
+def test_platform_retry_after_and_timeout_classification() -> None:
+    response = httpx.Response(429, headers={"Retry-After": "90"})
+    with pytest.raises(TransientPublishError) as exc_info:
+        raise_for_platform_response(response, "X publish")
+    assert exc_info.value.retry_after_seconds == 90
+
+    with pytest.raises(TransientPublishError):
+        raise_for_platform_response(httpx.Response(408), "X publish")
+
+    with pytest.raises(PermanentPublishError):
+        raise_for_platform_response(httpx.Response(403), "X publish")
