@@ -10,6 +10,7 @@ from src.adapters.base import (
     AccountAuthResult,
     BaseSocialAdapter,
     PermanentPublishError,
+    PublishOutcomeUnknown,
     PublishResult,
     RefreshedTokens,
     TransientPublishError,
