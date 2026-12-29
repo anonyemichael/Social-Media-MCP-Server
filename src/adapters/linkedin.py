@@ -268,11 +268,15 @@ class LinkedInAdapter(BaseSocialAdapter):
                 headers=self._rest_headers(access_token),
                 json=body,
             )
-            raise_for_platform_response(resp, "LinkedIn create post", ambiguous_on_server_error=True)
+            raise_for_platform_response(
+                resp, "LinkedIn create post", ambiguous_on_server_error=True
+            )
 
         post_urn = resp.headers.get("x-restli-id", "") or resp.headers.get("X-RestLi-Id", "")
         if not post_urn:
-            raise PublishOutcomeUnknown("LinkedIn may have created the post but returned no post ID.")
+            raise PublishOutcomeUnknown(
+                "LinkedIn may have created the post but returned no post ID."
+            )
         return PublishResult(
             platform_post_id=post_urn,
             published_url=f"https://www.linkedin.com/feed/update/{post_urn}",
