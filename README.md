@@ -9,7 +9,7 @@ It combines an MCP server, a FastAPI application, a review dashboard, PostgreSQL
 ## What it does
 
 - Connects social accounts through each platform's OAuth flow.
-- Stages image and video media in Cloudflare R2 or another S3-compatible object store.
+- Stages image and video media in Cloudflare R2 or another S3-compatible object store with SSRF-safe fetching, content inspection, strict download limits, and duplicate detection.
 - Validates drafts against platform-specific text and media requirements.
 - Places drafts in a human review queue before publishing.
 - Schedules approved posts for the publishing worker.
@@ -55,7 +55,7 @@ FastAPI / MCP server ---- Admin dashboard
 4. Review and approve or reject the post.
 5. The worker publishes approved posts when their scheduled time arrives.
 
-See [Architecture](docs/ARCHITECTURE.md) for component responsibilities and runtime boundaries.
+See [Architecture](docs/ARCHITECTURE.md) for component responsibilities, runtime boundaries, and media-storage security controls.
 
 ## Repository structure
 
