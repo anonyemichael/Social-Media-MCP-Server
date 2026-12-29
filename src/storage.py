@@ -180,7 +180,7 @@ async def _download_media_safely_impl(
         transport=transport or PinnedDNSAsyncTransport(),
     ) as client:
         for _ in range(max_redirects + 1):
-            validate_external_url(current_url, resolve_dns=resolve_dns)
+            validate_external_url(current_url, resolve_dns=resolve_dns and transport is not None)
             async with client.stream("GET", current_url) as resp:
                 if resp.status_code in {301, 302, 303, 307, 308}:
                     location = resp.headers.get("location")
