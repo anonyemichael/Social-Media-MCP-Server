@@ -126,6 +126,7 @@ class StagedMedia(Base):
         Enum(MediaType, name="media_type_enum", native_enum=False, length=16), nullable=False
     )
     mime_type: Mapped[str] = mapped_column(String(128), nullable=False)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, unique=True, index=True)
     file_size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
     duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
     width: Mapped[int | None] = mapped_column(Integer, nullable=True)
