@@ -136,6 +136,8 @@ async def test_jwt_verifier_accepts_valid_and_rejects_bad_claims() -> None:
         "http://[::1]/secret",
         "http://[::ffff:127.0.0.1]/secret",
         "http://metadata.google.internal/",
+        "http://service.internal/video.mp4",
+        "http://router.localhost/video.mp4",
         "http://user:pass@example.com/video.mp4",
         "http://example.com:invalid/video.mp4",
     ],
