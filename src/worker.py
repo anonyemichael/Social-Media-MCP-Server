@@ -294,17 +294,19 @@ async def process_claimed_post(
                     AuditActor.WORKER,
                     "publish_failed",
                     queue_id=post.id,
-                    details={"reason": str(exc)[:300]},
+                    details={"error_type": type(exc).__name__},
                 )
         return QueueStatus.FAILED
 
     except Exception as exc:
-        logger.exception("Unexpected error publishing post %s", post_id)
+        logger.error(
+            "Unexpected error publishing post %s (%s)", post_id, type(exc).__name__
+        )
         with get_session() as session:
             post = session.get(PostQueue, post_id)
             if post:
                 post.status = QueueStatus.FAILED
-                post.error_message = f"Unexpected worker error: {exc}"
+                post.error_message = f"Unexpected worker error ({type(exc).__name__})."
                 log_audit(
                     session,
                     AuditActor.WORKER,
