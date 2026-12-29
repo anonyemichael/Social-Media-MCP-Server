@@ -132,6 +132,7 @@ def _serialize_post(post: PostQueue) -> dict[str, Any]:
         "scheduled_for_utc": sched.isoformat(timespec="minutes") if sched else "",
         "scheduled_input": sched.strftime("%Y-%m-%dT%H:%M") if sched else "",
         "status": post.status.value,
+        "priority": post.priority,
         "retry_count": post.retry_count,
         "platform_post_id": post.platform_post_id,
         "published_url": post.published_url,
@@ -361,7 +362,12 @@ def create_app() -> FastAPI:
                     select(PostQueue)
                     .options(selectinload(PostQueue.account), selectinload(PostQueue.media))
                     .where(PostQueue.status == active_status)
-                    .order_by(PostQueue.scheduled_for_utc.asc())
+                    .order_by(
+                        PostQueue.priority.desc(),
+                        PostQueue.scheduled_for_utc.asc(),
+                        PostQueue.created_at.asc(),
+                        PostQueue.id.asc(),
+                    )
                     .limit(100)
                 )
                 .scalars()
@@ -580,6 +586,43 @@ def create_app() -> FastAPI:
             request, "_post_card.html", {"post": card, "csrf_token": admin["csrf"]}
         )
 
+    @app.post("/dashboard/posts/{queue_id}/cancel", response_class=HTMLResponse)
+    async def dashboard_cancel(
+        request: Request,
+        queue_id: str,
+        csrf_token: str = Form(...),
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> Response:
+        _verify_csrf(admin, csrf_token)
+        with get_session() as session:
+            stmt = select(PostQueue).where(PostQueue.id == _parse_queue_uuid(queue_id)).options(
+                selectinload(PostQueue.account), selectinload(PostQueue.media)
+            )
+            if session.get_bind().dialect.name == "postgresql":
+                stmt = stmt.with_for_update()
+            post = session.execute(stmt).scalar_one_or_none()
+            if post is None:
+                raise HTTPException(status_code=404, detail="Post not found.")
+            if post.status not in {QueueStatus.PENDING_REVIEW, QueueStatus.APPROVED}:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Cannot cancel a post in {post.status.value} state.",
+                )
+            previous_status = post.status.value
+            post.status = QueueStatus.CANCELLED
+            post.error_message = None
+            log_audit(
+                session,
+                AuditActor.WEB_ADMIN,
+                "cancel_queued_post",
+                queue_id=post.id,
+                details={"previous_status": previous_status},
+            )
+            card = _serialize_post(post)
+        return templates.TemplateResponse(
+            request, "_post_card.html", {"post": card, "csrf_token": admin["csrf"]}
+        )
+
     @app.post("/dashboard/posts/{queue_id}/edit", response_class=HTMLResponse)
     async def dashboard_edit(
         request: Request,
@@ -588,6 +631,7 @@ def create_app() -> FastAPI:
         caption: str = Form(...),
         title: str = Form(default=""),
         scheduled_for_utc: str = Form(default=""),
+        priority: int = Form(default=0),
         admin: dict[str, Any] = Depends(require_admin),
     ) -> Response:
         _verify_csrf(admin, csrf_token)
@@ -612,19 +656,34 @@ def create_app() -> FastAPI:
             )
             if not validation.valid:
                 raise HTTPException(status_code=400, detail="; ".join(validation.errors))
+            if not 0 <= priority <= 100:
+                raise HTTPException(status_code=400, detail="Priority must be between 0 and 100.")
             post.caption = caption
             post.title = new_title
+            post.priority = priority
             if scheduled_for_utc.strip():
-                dt = datetime.fromisoformat(scheduled_for_utc.strip().replace("Z", "+00:00"))
+                try:
+                    dt = datetime.fromisoformat(scheduled_for_utc.strip().replace("Z", "+00:00"))
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail="Enter a valid ISO date and time.") from exc
                 if dt.tzinfo is None:
+                    # The dashboard field is explicitly labelled UTC; never use server-local time.
                     dt = dt.replace(tzinfo=UTC)
-                post.scheduled_for_utc = dt.astimezone(UTC)
+                dt = dt.astimezone(UTC)
+                if dt <= utcnow():
+                    raise HTTPException(status_code=400, detail="Scheduled time must be in the future.")
+                post.scheduled_for_utc = dt
             log_audit(
                 session,
                 AuditActor.WEB_ADMIN,
                 "edit_queued_post",
                 queue_id=post.id,
-                details={"caption_length": len(caption), "title": post.title},
+                details={
+                    "caption_length": len(caption),
+                    "title": post.title,
+                    "priority": post.priority,
+                    "scheduled_for_utc": ensure_utc(post.scheduled_for_utc).isoformat(),
+                },
             )
             card = _serialize_post(post)
         return templates.TemplateResponse(
