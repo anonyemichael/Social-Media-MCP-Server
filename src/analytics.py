@@ -126,7 +126,7 @@ async def collect_post_metrics(
             if not rows:
                 return _result(platform, {}, status="unavailable",
                                reason="YouTube returned no analytics row for this video.")
-            return _result(platform, dict(zip(names, rows[0])))
+            return _result(platform, dict(zip(names, rows[0], strict=False)))
 
         if platform == Platform.INSTAGRAM:
             metrics = "views,reach,likes,comments,shares,saved,total_interactions"
@@ -183,7 +183,8 @@ async def collect_post_metrics(
                     return _result(
                         platform, {}, status="unavailable",
                         reason=(
-                            f"TikTok video.list permission unavailable (HTTP {response.status_code}); "
+                            "TikTok video.list permission unavailable "
+                            f"(HTTP {response.status_code}); "
                             "reconnect with approved video.list access."
                         ),
                     )
@@ -253,7 +254,8 @@ async def collect_post_metrics(
                 platform, {}, status="unavailable",
                 reason=(
                     "Member-post analytics are not enabled: this app has no verified member "
-                    "analytics entitlement. No organization-level or inferred metrics are substituted."
+                    "analytics entitlement. No organization-level or inferred "
+                    "metrics are substituted."
                 ),
             )
     return _result(platform, {}, status="unavailable", reason="Unsupported platform.")

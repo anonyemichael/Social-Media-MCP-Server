@@ -3,6 +3,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
+import httpx
+import src.analytics as analytics_module
+
 from src.analytics import _request, _result, collect_post_metrics
 from src.db import (
     AnalyticsSnapshot, Platform, PostQueue, QueueStatus, SocialAccount, get_session, utcnow,
@@ -84,8 +87,6 @@ def test_report_returns_historical_snapshots(seeded_accounts):
 
 
 async def test_tiktok_video_lookup_paginates_until_post_is_found(test_settings):
-    import httpx
-
     seen = []
 
     def handler(request):
@@ -111,9 +112,6 @@ async def test_tiktok_video_lookup_paginates_until_post_is_found(test_settings):
 
 
 async def test_provider_request_retries_rate_limit(monkeypatch):
-    import httpx
-    import src.analytics as analytics_module
-
     calls = 0
 
     async def no_sleep(_seconds):
