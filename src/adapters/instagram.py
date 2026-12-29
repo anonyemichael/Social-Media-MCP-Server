@@ -45,7 +45,10 @@ class InstagramAdapter(BaseSocialAdapter):
             "response_type": "code",
             "state": state,
         }
-        return f"https://www.facebook.com/{self.settings.meta_graph_api_version}/dialog/oauth?{urlencode(params)}"
+        return (
+            f"https://www.facebook.com/{self.settings.meta_graph_api_version}"
+            f"/dialog/oauth?{urlencode(params)}"
+        )
 
     async def exchange_code(
         self, code: str, code_verifier: str, redirect_uri: str
