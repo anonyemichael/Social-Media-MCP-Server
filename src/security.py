@@ -284,14 +284,10 @@ def generate_pkce_pair() -> tuple[str, str]:
 
 
 def _is_ip_allowed(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast:
-        return False
-    if ip.is_reserved or ip.is_unspecified:
-        return False
-    # Handle IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1)
+    """Allow only globally routable unicast addresses."""
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         return _is_ip_allowed(ip.ipv4_mapped)
-    return True
+    return ip.is_global
 
 
 def validate_external_url(url: str, resolve_dns: bool = True) -> str:
@@ -301,11 +297,17 @@ def validate_external_url(url: str, resolve_dns: bool = True) -> str:
         raise SSRFBlockedError(
             f"Disallowed URL scheme: {parsed.scheme!r}. Only http/https allowed."
         )
+    if parsed.username is not None or parsed.password is not None:
+        raise SSRFBlockedError("URLs containing embedded credentials are not allowed.")
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise SSRFBlockedError("URL contains an invalid port.") from exc
     host = parsed.hostname
     if not host:
         raise SSRFBlockedError("URL is missing a hostname.")
 
-    lower_host = host.lower()
+    lower_host = host.rstrip(".").lower()
     if lower_host in {"localhost", "metadata.google.internal", "metadata"} or lower_host.endswith(
         ".local"
     ):
