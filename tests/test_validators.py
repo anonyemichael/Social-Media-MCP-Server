@@ -90,7 +90,10 @@ def test_tiktok_supports_video_and_verified_domain_photo_media() -> None:
     oversized_dimensions = _media(
         MediaType.IMAGE, duration=None, width=1200, height=1080
     )
-    assert validate_post_content(Platform.TIKTOK, "photo", media=oversized_dimensions).valid is False
+    assert (
+        validate_post_content(Platform.TIKTOK, "photo", media=oversized_dimensions).valid
+        is False
+    
 
 
 def test_youtube_requires_title_and_video() -> None:
