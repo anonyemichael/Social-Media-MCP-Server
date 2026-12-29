@@ -14,7 +14,7 @@ Run `python scripts/benchmark_performance.py --rows 20000 --iterations 200`.
 
 The harness creates a disposable SQLite database, loads synthetic queue rows, and measures hourly-capacity count queries before and after adding the account-leading indexes. It prints p50/p95/mean latency and p95 percentage change. It never connects to the configured application database or external platforms.
 
-CI runs a 10,000-row / 50-iteration smoke benchmark. SQLite results are directional only; production acceptance should repeat against disposable PostgreSQL data and inspect `EXPLAIN (ANALYZE, BUFFERS)`.
+CI ran the 10,000-row / 50-iteration smoke benchmark on GitHub Actions (SQLite): published-count p95 fell from 0.901 ms to 0.567 ms (37.1%); in-flight-count p95 fell from 1.464 ms to 0.191 ms (87.0%). These are synthetic SQLite measurements from one CI runner, not production latency claims. Production acceptance should repeat against disposable PostgreSQL data and inspect `EXPLAIN (ANALYZE, BUFFERS)`. The CI suite also exercises concurrent PostgreSQL queue claims and account-capacity reservations against a disposable PostgreSQL 16 service.
 
 ## Baseline and trade-offs
 
