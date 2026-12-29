@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import uuid
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -12,6 +15,7 @@ import respx
 from src.adapters.base import (
     PermanentPublishError,
     PublishOutcomeUnknown,
+    TokenRefreshError,
     TransientPublishError,
     raise_for_platform_response,
 )
@@ -133,10 +137,17 @@ async def test_instagram_container_poll_and_publish(
     post = _make_post(acct, sample_image, caption="IG post")
     adapter = InstagramAdapter(test_settings)
     base = f"https://graph.facebook.com/{test_settings.meta_graph_api_version}"
+    seen_auth_params: dict[str, str] = {}
+
+    def capture_container(request: httpx.Request) -> httpx.Response:
+        seen_auth_params.update(
+            {key: values[0] for key, values in parse_qs(request.content.decode()).items()}
+        )
+        return httpx.Response(200, json={"id": "cont_1"})
 
     with respx.mock:
         respx.post(f"{base}/{acct.platform_user_id}/media").mock(
-            return_value=httpx.Response(200, json={"id": "cont_1"})
+            side_effect=capture_container
         )
         respx.get(f"{base}/cont_1").mock(
             return_value=httpx.Response(200, json={"status_code": "FINISHED"})
@@ -151,6 +162,13 @@ async def test_instagram_container_poll_and_publish(
 
     assert res.platform_post_id == "ig_post_99"
     assert res.published_url == "https://instagram.com/p/abc"
+    expected_proof = hmac.new(
+        test_settings.meta_app_secret.encode("utf-8"),
+        b"tok",
+        hashlib.sha256,
+    ).hexdigest()
+    assert seen_auth_params["appsecret_proof"] == expected_proof
+    assert seen_auth_params["access_token"] == "tok"
 
 
 @pytest.mark.asyncio
@@ -429,4 +447,9 @@ async def test_tiktok_oauth_requests_only_basic_profile_fields(
 
     assert account.platform_user_id == "open_123"
     assert account.handle == "Creator"
-    assert user_info.calls.last.request.url.params["fields"] == "open_id,display_name"
+    assert user_info.calls[0].request.url.params["fields"] == "open_id,display_name"
+
+
+def test_unauthorized_platform_response_requires_reconnection() -> None:
+    with pytest.raises(TokenRefreshError, match="reconnect"):
+        raise_for_platform_response(httpx.Response(401), "X user lookup")
