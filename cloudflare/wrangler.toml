@@ -1,0 +1,26 @@
+name = "social-media-mcp-server"
+main = "worker.py"
+compatibility_date = "2026-12-29"
+compatibility_flags = ["python_workers"]
+workers_dev = true
+preview_urls = false
+
+[observability]
+enabled = true
+
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "REPLACE_WITH_HYPERDRIVE_CONFIG_ID"
+
+# R2 S3 credentials and media processing are still being ported.
+# Do not bind production media storage until the R2 adapter is implemented and tested.
+
+[vars]
+ENVIRONMENT = "production"
+COOKIE_SECURE = "true"
+DRY_RUN = "true"
+AUTH_DISABLED = "false"
+ALLOW_MCP_APPROVAL = "false"
+
+[limits]
+cpu_ms = 30000
