@@ -665,13 +665,17 @@ def create_app() -> FastAPI:
                 try:
                     dt = datetime.fromisoformat(scheduled_for_utc.strip().replace("Z", "+00:00"))
                 except ValueError as exc:
-                    raise HTTPException(status_code=400, detail="Enter a valid ISO date and time.") from exc
+                    raise HTTPException(
+                        status_code=400, detail="Enter a valid ISO date and time."
+                    ) from exc
                 if dt.tzinfo is None:
                     # The dashboard field is explicitly labelled UTC; never use server-local time.
                     dt = dt.replace(tzinfo=UTC)
                 dt = dt.astimezone(UTC)
                 if dt <= utcnow():
-                    raise HTTPException(status_code=400, detail="Scheduled time must be in the future.")
+                    raise HTTPException(
+                        status_code=400, detail="Scheduled time must be in the future."
+                    )
                 post.scheduled_for_utc = dt
             log_audit(
                 session,
