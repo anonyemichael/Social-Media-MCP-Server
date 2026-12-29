@@ -171,6 +171,7 @@ def test_production_settings_fail_closed(fernet_key: str) -> None:
         "environment": "production",
         "public_base_url": "https://social.example.com",
         "public_domain": "social.example.com",
+        "s3_public_base_url": "https://media.social.example.com",
         "cookie_secure": True,
         "auth_disabled": False,
         "session_secret": "s" * 48,
