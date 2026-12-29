@@ -25,7 +25,9 @@ def percentile(values: list[float], fraction: float) -> float:
     return ordered[min(len(ordered) - 1, int((len(ordered) - 1) * fraction))]
 
 
-def measure(session: Session, query: str, params: dict[str, object], iterations: int) -> dict[str, float]:
+def measure(
+    session: Session, query: str, params: dict[str, object], iterations: int
+) -> dict[str, float]:
     samples: list[float] = []
     for _ in range(iterations):
         start = time.perf_counter()
@@ -99,7 +101,10 @@ def run(rows: int, iterations: int) -> None:
             }
             print(f"dataset_rows={rows} iterations={iterations} database=SQLite")
             print("before (existing schema indexes)")
-            before = {name: measure(session, query, params, iterations) for name, query in queries.items()}
+            before = {
+                name: measure(session, query, params, iterations)
+                for name, query in queries.items()
+            }
             for name, metrics in before.items():
                 print(f"{name}: {metrics}")
 
@@ -113,7 +118,10 @@ def run(rows: int, iterations: int) -> None:
             ))
             session.commit()
             print("after (optimized per-account indexes)")
-            after = {name: measure(session, query, params, iterations) for name, query in queries.items()}
+            after = {
+                name: measure(session, query, params, iterations)
+                for name, query in queries.items()
+            }
             for name, metrics in after.items():
                 print(f"{name}: {metrics}")
             for name in queries:
