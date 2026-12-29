@@ -2,6 +2,7 @@
 {% block title %}Dashboard — Social MCP Queue{% endblock %}
 {% block header_actions %}
 <form method="post" action="/logout" style="margin:0;">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
   <button class="btn btn-ghost" type="submit">Log out</button>
 </form>
 {% endblock %}

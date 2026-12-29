@@ -61,6 +61,7 @@ def _parse_queue_uuid(raw: str) -> uuid.UUID:
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=f"Invalid queue_id UUID: {raw!r}") from exc
 
+
 _jwt_verifier_override: OAuthJWTVerifier | None = None
 
 
@@ -275,7 +276,11 @@ def create_app() -> FastAPI:
         return resp
 
     @app.post("/logout")
-    async def logout() -> RedirectResponse:
+    async def logout(
+        csrf_token: str = Form(...),
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> RedirectResponse:
+        _verify_csrf(admin, csrf_token)
         resp = RedirectResponse(url="/login", status_code=303)
         resp.delete_cookie(SESSION_COOKIE_NAME)
         return resp
