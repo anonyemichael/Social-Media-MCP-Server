@@ -68,3 +68,13 @@ Network uploads and long-running platform polling should happen outside database
 The current Docker Compose setup runs PostgreSQL, a migration process, the FastAPI/MCP application, the publisher worker, and Caddy. See [Deployment Guide](DEPLOYMENT.md).
 
 The deployment files describe the current container-based setup; they do not guarantee that a particular hosting provider's free tier can run the API and long-lived worker reliably.
+
+
+## Publishing recovery and delivery semantics
+
+- PostgreSQL workers claim due jobs in short transactions with `FOR UPDATE SKIP LOCKED`; the claim is committed before platform network calls begin.
+- Stale `publishing` rows are locked with `SKIP LOCKED` during recovery so concurrent worker replicas cannot recover the same row twice.
+- A stale publishing row is moved to `reconciliation_required`, not automatically re-queued. A worker can lose its connection after a platform accepts a post but before the database records the result; automatic retry in that window can create a duplicate.
+- An administrator must check the destination platform and explicitly confirm that no post exists before using the dashboard retry action. The confirmation is recorded in the audit log.
+- Transient HTTP/network failures use capped exponential backoff with jitter. HTTP `Retry-After` is honored for numeric and HTTP-date values, capped at one hour. Permanent platform responses and token-refresh failures are not retried automatically.
+- This is **not exactly-once delivery**. Providers do not expose a common idempotency contract across all five adapters. Ambiguous outcomes are held for reconciliation rather than claiming a guarantee the platform APIs cannot provide.
