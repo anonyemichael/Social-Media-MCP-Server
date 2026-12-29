@@ -167,7 +167,7 @@ class TikTokAdapter(BaseSocialAdapter):
             raise_for_platform_response(
                 response,
                 "TikTok video binary upload",
-                ambiguous_on_server_error=True,
+                ambiguous_on_server_error=end == size - 1,
             )
             expected_status = 201 if end == size - 1 else 206
             if response.status_code != expected_status:
