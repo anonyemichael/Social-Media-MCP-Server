@@ -646,3 +646,64 @@ async def test_linkedin_video_upload_requires_etag_for_every_part(
         )
         with pytest.raises(TransientPublishError, match="ETag"):
             await adapter._upload_video("tok", author_urn, sample_video, fake_storage)
+
+
+def test_linkedin_rejects_untrusted_upload_hosts() -> None:
+    with pytest.raises(PermanentPublishError, match="invalid media upload URL"):
+        LinkedInAdapter._validated_upload_url("https://evil.example/upload")
+
+
+@pytest.mark.asyncio
+async def test_youtube_rejects_untrusted_resumable_upload_location(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    sample_video: StagedMedia,
+    fake_storage: FakeStorage,
+) -> None:
+    account = seeded_accounts[Platform.YOUTUBE]
+    post = _make_post(account, sample_video, title="Video")
+    adapter = YouTubeAdapter(test_settings)
+
+    with respx.mock:
+        respx.post("https://www.googleapis.com/upload/youtube/v3/videos").mock(
+            return_value=httpx.Response(
+                200,
+                headers={"Location": "https://evil.example/upload?token=bad"},
+            )
+        )
+        with pytest.raises(PermanentPublishError, match="invalid resumable upload URL"):
+            await adapter.publish("tok", account, post, sample_video, fake_storage)
+
+
+@pytest.mark.asyncio
+async def test_tiktok_rejects_untrusted_binary_upload_location(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    sample_video: StagedMedia,
+    fake_storage: FakeStorage,
+) -> None:
+    account = seeded_accounts[Platform.TIKTOK]
+    post = _make_post(account, sample_video)
+    adapter = TikTokAdapter(test_settings)
+
+    with respx.mock:
+        respx.post("https://open.tiktokapis.com/v2/post/publish/creator_info/query/").mock(
+            return_value=httpx.Response(
+                200,
+                json={"data": {"privacy_level_options": ["SELF_ONLY"]}, "error": {"code": "ok"}},
+            )
+        )
+        respx.post("https://open.tiktokapis.com/v2/post/publish/video/init/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "publish_id": "bad_upload",
+                        "upload_url": "https://open-upload.tiktokapis.com.evil.example/video",
+                    },
+                    "error": {"code": "ok"},
+                },
+            )
+        )
+        with pytest.raises(PermanentPublishError, match="invalid video upload URL"):
+            await adapter.publish("tok", account, post, sample_video, fake_storage)
