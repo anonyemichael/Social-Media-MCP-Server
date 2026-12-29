@@ -94,7 +94,10 @@ def _default_owner_sub() -> str:
     """Use the configured single-tenant owner for trusted model creation paths."""
     from src.config import get_settings
 
-    return get_settings().allowed_owner_sub or "__unassigned__"
+    settings = get_settings()
+    if settings.environment == "test":
+        return settings.allowed_owner_sub or "__test__"
+    return settings.allowed_owner_sub or "__unassigned__"
 
 
 class SocialAccount(Base):
