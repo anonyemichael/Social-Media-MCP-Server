@@ -107,11 +107,13 @@ class Settings(BaseSettings):
             or parsed.query
             or parsed.fragment
         ):
-            raise ValueError("PUBLIC_BASE_URL must be a valid absolute HTTP(S) URL without credentials")
+            raise ValueError(
+                "PUBLIC_BASE_URL must be a valid absolute HTTP(S) URL without credentials"
+            )
         return value
 
     @model_validator(mode="after")
-    def validate_security_configuration(self) -> "Settings":
+    def validate_security_configuration(self) -> Settings:
         if self.environment == "production":
             errors: list[str] = []
             if self.auth_disabled:
