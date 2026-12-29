@@ -25,6 +25,7 @@ from src.db import (
     AuditLog,
     Platform,
     PostQueue,
+    PublishAttempt,
     QueueStatus,
     SocialAccount,
     ensure_utc,
@@ -490,6 +491,16 @@ def create_app() -> FastAPI:
                     detail="Only failed or reconciled posts can be retried.",
                 )
             reconciled = post.status == QueueStatus.RECONCILIATION_REQUIRED
+            if reconciled:
+                unresolved_attempts = session.execute(
+                    select(PublishAttempt).where(
+                        PublishAttempt.queue_id == post.id,
+                        PublishAttempt.state == "ambiguous",
+                    )
+                ).scalars().all()
+                for attempt in unresolved_attempts:
+                    attempt.state = "reconciled_absent"
+                    attempt.error_message = "Administrator verified no public post exists."
             post.status = QueueStatus.APPROVED
             post.retry_count = 0
             post.error_message = None
@@ -544,6 +555,19 @@ def create_app() -> FastAPI:
             post.published_url = normalized_url
             post.published_at = utcnow()
             post.error_message = None
+            unresolved_attempts = session.execute(
+                select(PublishAttempt).where(
+                    PublishAttempt.queue_id == post.id,
+                    PublishAttempt.state.in_({"started", "ambiguous"}),
+                ).order_by(PublishAttempt.attempt_number.desc())
+            ).scalars().all()
+            if unresolved_attempts:
+                attempt = unresolved_attempts[0]
+                attempt.state = "published"
+                attempt.finished_at = utcnow()
+                attempt.platform_post_id = normalized_post_id
+                attempt.published_url = normalized_url
+                attempt.error_message = "Administrator reconciled the provider publication."
             log_audit(
                 session,
                 AuditActor.WEB_ADMIN,

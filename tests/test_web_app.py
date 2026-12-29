@@ -9,7 +9,15 @@ from urllib.parse import parse_qs, urlparse
 
 from fastapi.testclient import TestClient
 
-from src.db import Platform, PostQueue, QueueStatus, SocialAccount, get_session, utcnow
+from src.db import (
+    Platform,
+    PostQueue,
+    PublishAttempt,
+    QueueStatus,
+    SocialAccount,
+    get_session,
+    utcnow,
+)
 from src.mcp_server import queue_post_for_review
 from src.security import verify_signed_payload
 from src.web_app import create_app
@@ -209,6 +217,10 @@ def test_ambiguous_publish_requires_platform_check_before_retry(
         )
         session.add(post)
         session.flush()
+        session.add(PublishAttempt(
+            queue_id=post.id, attempt_number=1, idempotency_key="c" * 64,
+            state="ambiguous", started_at=utcnow(), finished_at=utcnow(),
+        ))
         queue_uuid = post.id
         queue_id = str(queue_uuid)
 
@@ -239,8 +251,10 @@ def test_ambiguous_publish_requires_platform_check_before_retry(
 
     with get_session() as session:
         saved = session.get(PostQueue, uuid.UUID(queue_id))
+        attempt = session.query(PublishAttempt).filter_by(queue_id=uuid.UUID(queue_id)).one()
         assert saved is not None
         assert saved.status == QueueStatus.APPROVED
+        assert attempt.state == "reconciled_absent"
 
 
 def test_ambiguous_publish_can_be_marked_published_after_verification(
@@ -258,6 +272,10 @@ def test_ambiguous_publish_can_be_marked_published_after_verification(
         )
         session.add(post)
         session.flush()
+        session.add(PublishAttempt(
+            queue_id=post.id, attempt_number=1, idempotency_key="d" * 64,
+            state="ambiguous", started_at=utcnow(), finished_at=utcnow(),
+        ))
         queue_id = str(post.id)
 
     app = create_app()
@@ -287,3 +305,6 @@ def test_ambiguous_publish_can_be_marked_published_after_verification(
         assert saved.platform_post_id == "tweet_123"
         assert saved.published_url == "https://x.com/example/status/tweet_123"
         assert saved.published_at is not None
+        attempt = session.query(PublishAttempt).filter_by(queue_id=uuid.UUID(queue_id)).one()
+        assert attempt.state == "published"
+        assert attempt.platform_post_id == "tweet_123"

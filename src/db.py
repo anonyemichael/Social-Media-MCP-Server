@@ -179,6 +179,36 @@ class PostQueue(Base):
     media: Mapped[StagedMedia | None] = relationship(back_populates="posts")
 
 
+class PublishAttempt(Base):
+    """Durable record of one provider submission attempt.
+
+    The idempotency key is stable for a logical post revision. It is an internal
+    correlation key; adapters must not assume providers honor it.
+    """
+
+    __tablename__ = "publish_attempts"
+    __table_args__ = (
+        UniqueConstraint("queue_id", "attempt_number", name="uq_publish_attempt_queue_number"),
+        Index("ix_publish_attempt_queue_state", "queue_id", "state"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    queue_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("post_queue.id", ondelete="CASCADE"), nullable=False
+    )
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
+    state: Mapped[str] = mapped_column(String(24), nullable=False, default="started")
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    platform_post_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    published_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    error_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
 

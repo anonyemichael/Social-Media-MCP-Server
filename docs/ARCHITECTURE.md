@@ -108,3 +108,37 @@ The deployment files describe the current container-based setup; they do not gua
 - SHA-256 fingerprints prevent duplicate staged records and uploads. If the database write fails after an object upload, the uploaded object is deleted. S3 transfers use bounded multipart concurrency and SDK retries; abandoned multipart uploads can be aborted by the storage maintenance helper.
 - Production media URLs must use an HTTPS CDN/custom hostname. Do not expose bucket credentials or private object-store endpoint URLs. Keep the bucket private when using signed URLs and use the shortest practical expiry.
 - The reference-aware orphan cleanup helper removes only media older than the supplied retention cutoff that is not referenced by any queued post. Run `python scripts/cleanup_media.py` periodically with cron or the host's built-in scheduler. The default retention is 30 days (`MEDIA_ORPHAN_RETENTION_DAYS`, minimum 7 days); the same command aborts multipart uploads older than 24 hours.
+
+## Phase 5: durable publication attempts and crash recovery
+
+Every real publication invocation first writes a durable `publish_attempts` row.
+The row records a stable SHA-256 correlation key derived from the queue ID and
+payload fingerprint, an attempt sequence, timestamps, and a terminal outcome.
+The key is an internal idempotency/correlation identifier; it is **not** sent as
+an idempotency header to providers that do not document support for one.
+
+Attempt states are `started`, `retryable`, `permanent_failure`, `ambiguous`,
+`reconciled_absent`, `published`, and `simulated`. A stale `started` attempt is converted to
+`ambiguous` during stale-job recovery. A second invocation refuses to submit
+while an earlier attempt remains `started`. A successful provider response and
+the queue's published state are committed in the same database transaction.
+If that transaction fails or the process exits first, the durable attempt remains
+`started` and later recovery requires reconciliation.
+
+### Provider idempotency limitations
+
+The supported platform adapters do not share a documented, uniform idempotency
+key contract for creating public posts. The local key therefore supports audit,
+correlation, and duplicate-invocation suppression only; it cannot force a provider
+to deduplicate requests. X, Instagram Graph API, TikTok Direct Post, LinkedIn
+Posts, and YouTube video insertion each have different create/upload workflows.
+In particular, media upload/session identifiers are not equivalent to a
+provider-wide idempotency key for the final public post.
+
+Connection failures before a request is established and explicit provider
+rate-limit rejections can be retried. Read/write timeouts, ambiguous server
+responses, stale in-flight attempts, and unexpected exceptions during submission
+must be reconciled against the provider before another public create request.
+This is conservative at the cost of occasionally requiring manual intervention.
+Exactly-once publication cannot be guaranteed where a provider offers no
+idempotency or reliable lookup contract.
