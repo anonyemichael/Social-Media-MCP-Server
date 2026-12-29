@@ -256,6 +256,8 @@ async def download_media_safely(
         )
     except TimeoutError as exc:
         raise MediaDownloadError("Media download exceeded its total time limit.") from exc
+    except httpx.HTTPError as exc:
+        raise MediaDownloadError("Media source request failed or timed out.") from exc
 
 
 def _inspect_image(file_path: Path, declared_mime: str) -> MediaMetadata:
@@ -278,6 +280,7 @@ def _inspect_image(file_path: Path, declared_mime: str) -> MediaMetadata:
     if mime_type is None:
         raise MediaInspectionError("Unsupported image format.")
     declared = declared_mime.split(";", 1)[0].strip().lower()
+    declared = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg"}.get(declared, declared)
     if declared and declared not in {"application/octet-stream", "binary/octet-stream", mime_type}:
         raise MediaInspectionError(
             f"Declared image MIME type {declared!r} does not match detected content {mime_type!r}."
@@ -343,7 +346,10 @@ def _inspect_video(file_path: Path, declared_mime: str) -> MediaMetadata:
     else:
         raise MediaInspectionError("Unsupported or unrecognized video container format.")
     declared = declared_mime.split(";", 1)[0].strip().lower()
-    if declared and declared not in {"application/octet-stream", "binary/octet-stream", mime_type, "video/x-m4v"}:
+    if declared and declared not in {
+        "application/octet-stream", "binary/octet-stream", mime_type,
+        "video/x-m4v", "video/quicktime" if mime_type == "video/mp4" else mime_type,
+    }:
         raise MediaInspectionError(
             f"Declared video MIME type {declared!r} does not match detected content {mime_type!r}."
         )
