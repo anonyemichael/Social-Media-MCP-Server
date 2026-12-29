@@ -63,7 +63,7 @@ Shared upload, polling, token-refresh, and provider-error classification belongs
 - TikTok photo posts use PULL_FROM_URL only. Configure TIKTOK_VERIFIED_DOMAIN to the exact hostname verified in the TikTok Developer Portal before enabling this mode.
 - Instagram currently uses the Facebook Login / Instagram Graph API path and expects an eligible professional Instagram account linked to a Facebook Page. Instagram Login is a separate supported integration path and does not use the same OAuth scopes or host.
 - YouTube uploads default to private. The application does not make a made-for-kids declaration on behalf of the account owner.
-- X media publishing and LinkedIn REST Posts use user-authorized access tokens. LinkedIn organization publishing requires additional organization scopes and authorization checks not currently implemented.
+- X media publishing uses the single-request endpoint for small images and chunked upload/finalize/status endpoints for GIFs and video. LinkedIn REST Posts use user-authorized access tokens; each signed upload URL is restricted to HTTPS LinkedIn/LICDN hosts. LinkedIn organization publishing requires additional organization scopes and authorization checks not currently implemented.
 - LinkedIn's version header and Meta's Graph API version are configurable and should be kept current as upstream versions are released.
 
 ### Official API references
@@ -72,6 +72,7 @@ Shared upload, polling, token-refresh, and provider-error classification belongs
 - LinkedIn [Marketing API versioning](https://learn.microsoft.com/linkedin/marketing/versioning).
 - Meta [Graph API version lifecycle](https://developers.facebook.com/docs/graph-api/changelog/versions/) and [server-side Graph API security](https://developers.facebook.com/docs/graph-api/guides/secure-requests).
 - YouTube [videos.insert](https://developers.google.com/youtube/v3/docs/videos/insert) and [OAuth web-server flow](https://developers.google.com/identity/protocols/oauth2/web-server).
+- X [Media API client reference](https://docs.x.com/xdks/python/reference/clients/media) and [Media upload status](https://docs.x.com/x-api/media/get-media-upload-status).
 
 ## Database and worker guarantees
 
