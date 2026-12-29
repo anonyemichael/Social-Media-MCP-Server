@@ -164,7 +164,7 @@ class YouTubeAdapter(BaseSocialAdapter):
                         },
                         content=file_bytes,
                     )
-                except httpx.TimeoutException as exc:
+                except (httpx.ReadTimeout, httpx.WriteTimeout) as exc:
                     raise PublishOutcomeUnknown("YouTube upload timed out; the remote upload outcome is unknown.") from exc
                 raise_for_platform_response(put_resp, "YouTube video binary upload", ambiguous_on_server_error=True)
                 data = put_resp.json()
