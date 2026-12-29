@@ -135,7 +135,9 @@ class StagedMedia(Base):
     __tablename__ = "staged_media"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    owner_sub: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    owner_sub: Mapped[str] = mapped_column(
+        String(255), nullable=False, index=True, default=_default_owner_sub
+    )
     r2_key: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
     public_url: Mapped[str] = mapped_column(Text, nullable=False)
     media_type: Mapped[MediaType] = mapped_column(
