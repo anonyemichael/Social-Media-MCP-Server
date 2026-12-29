@@ -26,8 +26,8 @@ from sqlalchemy.orm import Session
 
 from src.config import Settings
 from src.db import MediaType, PostQueue, StagedMedia
-from src.security import SSRFBlockedError, validate_external_url
 from src.media_security import PinnedDNSAsyncTransport
+from src.security import SSRFBlockedError, validate_external_url
 
 
 class MediaError(Exception):
@@ -132,11 +132,19 @@ class S3R2Storage:
     def abort_incomplete_uploads(self, older_than: datetime) -> int:
         """Abort abandoned multipart uploads older than a UTC cutoff."""
         aborted = 0
+        cutoff = older_than.replace(tzinfo=UTC) if older_than.tzinfo is None else older_than.astimezone(UTC)
         paginator = self._client.get_paginator("list_multipart_uploads")
         for page in paginator.paginate(Bucket=self.bucket):
             for upload in page.get("Uploads", []):
                 initiated = upload.get("Initiated")
-                if initiated is not None and initiated < older_than:
+                if initiated is not None:
+                    initiated_utc = (
+                        initiated.replace(tzinfo=UTC)
+                        if initiated.tzinfo is None
+                        else initiated.astimezone(UTC)
+                    )
+                    if initiated_utc >= cutoff:
+                        continue
                     self._client.abort_multipart_upload(
                         Bucket=self.bucket, Key=upload["Key"], UploadId=upload["UploadId"]
                     )
@@ -200,7 +208,7 @@ async def _download_media_safely_impl(
                 temp_path = Path(raw_path)
                 total = 0
                 try:
-                    with open(fd, "wb") as handle:
+                    with os.fdopen(fd, "wb") as handle:
                         async for chunk in resp.aiter_bytes(chunk_size=65_536):
                             total += len(chunk)
                             if total > max_bytes:
