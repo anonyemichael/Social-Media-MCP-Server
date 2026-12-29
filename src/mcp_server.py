@@ -1,14 +1,17 @@
-"""MCP server exposing all 7 social media scheduling and review queue tools."""
+"""MCP interface for safe social account, media, draft, and publishing workflows."""
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
+from src.analytics_tools import register_analytics_tools
 from src.config import get_settings
 from src.db import (
     AuditActor,
@@ -25,6 +28,7 @@ from src.db import (
 from src.security import SSRFBlockedError
 from src.storage import MediaError, S3R2Storage, StorageBackend
 from src.storage import stage_media_from_url as _stage_media
+from src.tenant import current_owner_sub
 from src.validators import validate_post_content
 
 mcp = MCPServer("social-media-mcp-queue")
@@ -79,11 +83,15 @@ def _token_health(expires_at: datetime) -> str:
 
 @mcp.tool()
 def list_connected_handles() -> list[dict[str, Any]]:
-    """List all active connected social media accounts and their OAuth token health."""
+    """List active social accounts belonging only to the authenticated tenant."""
+    owner_sub = current_owner_sub()
     with get_session() as session:
         stmt = (
             select(SocialAccount)
-            .where(SocialAccount.is_active.is_(True))
+            .where(
+                SocialAccount.is_active.is_(True),
+                SocialAccount.owner_sub == owner_sub,
+            )
             .order_by(SocialAccount.platform, SocialAccount.handle)
         )
         accounts = session.execute(stmt).scalars().all()
@@ -109,6 +117,7 @@ async def stage_media_from_url(
     """Download media from a public HTTP/HTTPS URL, inspect metadata, and stage in R2/S3."""
     settings = get_settings()
     try:
+        owner_sub = current_owner_sub()
         mtype = MediaType(media_type)
         with get_session() as session:
             staged = await _stage_media(
@@ -118,6 +127,7 @@ async def stage_media_from_url(
                 media_type=mtype,
                 max_bytes=settings.max_media_bytes,
             )
+            staged.owner_sub = owner_sub
             log_audit(
                 session,
                 AuditActor.MCP_AI,
@@ -140,7 +150,7 @@ async def stage_media_from_url(
                 "height": staged.height,
                 "duration_seconds": staged.duration_seconds,
             }
-    except (SSRFBlockedError, MediaError, ValueError) as exc:
+    except (SSRFBlockedError, MediaError, ValueError, PermissionError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -153,13 +163,19 @@ def validate_post_draft(
 ) -> dict[str, Any]:
     """Dry-run validate a post draft against platform text, title, and media rules."""
     try:
+        owner_sub = current_owner_sub()
         acct_uuid = _parse_uuid(account_id, "account_id")
         media_uuid = _parse_uuid(media_id, "media_id") if media_id else None
-    except ValueError as exc:
+    except (ValueError, PermissionError) as exc:
         return {"valid": False, "errors": [str(exc)], "warnings": []}
 
     with get_session() as session:
-        account = session.get(SocialAccount, acct_uuid)
+        account = session.execute(
+            select(SocialAccount).where(
+                SocialAccount.id == acct_uuid,
+                SocialAccount.owner_sub == owner_sub,
+            )
+        ).scalar_one_or_none()
         if not account or not account.is_active:
             return {
                 "valid": False,
@@ -168,7 +184,12 @@ def validate_post_draft(
             }
         media: StagedMedia | None = None
         if media_uuid is not None:
-            media = session.get(StagedMedia, media_uuid)
+            media = session.execute(
+                select(StagedMedia).where(
+                    StagedMedia.id == media_uuid,
+                    StagedMedia.owner_sub == owner_sub,
+                )
+            ).scalar_one_or_none()
             if not media:
                 return {
                     "valid": False,
@@ -194,24 +215,38 @@ def queue_post_for_review(
     scheduled_for_iso: str,
     media_id: str | None = None,
     title: str | None = None,
+    priority: int = 0,
 ) -> dict[str, Any]:
     """Queue a validated post as 'pending_review' for human approval before publishing."""
     settings = get_settings()
     try:
+        owner_sub = current_owner_sub()
         acct_uuid = _parse_uuid(account_id, "account_id")
         media_uuid = _parse_uuid(media_id, "media_id") if media_id else None
         scheduled_dt = _parse_future_iso(scheduled_for_iso)
-    except ValueError as exc:
+        if not isinstance(priority, int) or isinstance(priority, bool) or not 0 <= priority <= 100:
+            raise ValueError("priority must be an integer between 0 and 100.")
+    except (ValueError, PermissionError) as exc:
         return {"ok": False, "error": str(exc)}
 
     with get_session() as session:
-        account = session.get(SocialAccount, acct_uuid)
+        account = session.execute(
+            select(SocialAccount).where(
+                SocialAccount.id == acct_uuid,
+                SocialAccount.owner_sub == owner_sub,
+            )
+        ).scalar_one_or_none()
         if not account or not account.is_active:
             return {"ok": False, "error": f"Active social account not found: {account_id}"}
 
         media: StagedMedia | None = None
         if media_uuid is not None:
-            media = session.get(StagedMedia, media_uuid)
+            media = session.execute(
+                select(StagedMedia).where(
+                    StagedMedia.id == media_uuid,
+                    StagedMedia.owner_sub == owner_sub,
+                )
+            ).scalar_one_or_none()
             if not media:
                 return {"ok": False, "error": f"Staged media not found: {media_id}"}
 
@@ -228,6 +263,37 @@ def queue_post_for_review(
                 "validation": validation.to_dict(),
             }
 
+        account_handle = account.handle
+        request_fingerprint = hashlib.sha256(
+            "\\0".join(
+                [
+                    str(account.id),
+                    title.strip() if title else "",
+                    caption,
+                    str(media.id) if media else "",
+                    scheduled_dt.isoformat(),
+                    str(priority),
+                ]
+            ).encode()
+        ).hexdigest()
+        existing = session.execute(
+            select(PostQueue).where(PostQueue.request_fingerprint == request_fingerprint)
+        ).scalar_one_or_none()
+        if existing is not None:
+            return {
+                "ok": True,
+                "duplicate": True,
+                "queue_id": str(existing.id),
+                "platform": existing.platform,
+                "handle": account_handle,
+                "status": existing.status.value,
+                "scheduled_for_utc": ensure_utc(existing.scheduled_for_utc).isoformat(),
+                "review_url": (
+                    f"{settings.public_base_url}/dashboard?status=pending_review#post-{existing.id}"
+                ),
+                "warnings": validation.warnings,
+            }
+
         post = PostQueue(
             account_id=account.id,
             platform=account.platform.value,
@@ -236,9 +302,35 @@ def queue_post_for_review(
             media_id=media.id if media else None,
             scheduled_for_utc=scheduled_dt,
             status=QueueStatus.PENDING_REVIEW,
+            priority=priority,
+            request_fingerprint=request_fingerprint,
         )
         session.add(post)
-        session.flush()
+        try:
+            session.flush()
+        except IntegrityError:
+            # A concurrent identical request may win the unique fingerprint insert.
+            session.rollback()
+            existing = session.execute(
+                select(PostQueue).where(
+                    PostQueue.request_fingerprint == request_fingerprint
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                raise
+            return {
+                "ok": True,
+                "duplicate": True,
+                "queue_id": str(existing.id),
+                "platform": existing.platform,
+                "handle": account.handle,
+                "status": existing.status.value,
+                "scheduled_for_utc": ensure_utc(existing.scheduled_for_utc).isoformat(),
+                "review_url": (
+                    f"{settings.public_base_url}/dashboard?status=pending_review#post-{existing.id}"
+                ),
+                "warnings": validation.warnings,
+            }
         log_audit(
             session,
             AuditActor.MCP_AI,
@@ -249,6 +341,7 @@ def queue_post_for_review(
                 "account_id": str(account.id),
                 "scheduled_for_utc": scheduled_dt.isoformat(),
                 "has_media": media is not None,
+                "priority": priority,
             },
         )
         return {
@@ -257,6 +350,7 @@ def queue_post_for_review(
             "platform": post.platform,
             "handle": account.handle,
             "status": post.status.value,
+            "priority": post.priority,
             "scheduled_for_utc": scheduled_dt.isoformat(),
             "review_url": (
                 f"{settings.public_base_url}/dashboard?status=pending_review#post-{post.id}"
@@ -270,7 +364,8 @@ def list_review_queue(
     status: str = "pending_review",
     limit: int = 20,
 ) -> list[dict[str, Any]]:
-    """List queued posts filtered by status, ordered by scheduled_for_utc ascending."""
+    """List the authenticated tenant's queued posts filtered by status."""
+    owner_sub = current_owner_sub()
     try:
         queue_status = QueueStatus(status.lower())
     except ValueError:
@@ -281,8 +376,17 @@ def list_review_queue(
     with get_session() as session:
         stmt = (
             select(PostQueue)
-            .where(PostQueue.status == queue_status)
-            .order_by(PostQueue.scheduled_for_utc.asc())
+            .join(SocialAccount, SocialAccount.id == PostQueue.account_id)
+            .where(
+                PostQueue.status == queue_status,
+                SocialAccount.owner_sub == owner_sub,
+            )
+            .order_by(
+                PostQueue.priority.desc(),
+                PostQueue.scheduled_for_utc.asc(),
+                PostQueue.created_at.asc(),
+                PostQueue.id.asc(),
+            )
             .limit(clamped_limit)
         )
         posts = session.execute(stmt).scalars().all()
@@ -301,6 +405,7 @@ def list_review_queue(
                     "media_type": post.media.media_type.value if post.media else None,
                     "scheduled_for_utc": sched.isoformat() if sched else None,
                     "status": post.status.value,
+                    "priority": post.priority,
                     "retry_count": post.retry_count,
                     "published_url": post.published_url,
                     "error_message": post.error_message,
@@ -318,13 +423,18 @@ def edit_queued_post(
 ) -> dict[str, Any]:
     """Edit caption, title, or scheduled time for a post in pending_review or approved state."""
     try:
+        owner_sub = current_owner_sub()
         post_uuid = _parse_uuid(queue_id, "queue_id")
         new_sched = _parse_future_iso(scheduled_for_iso) if scheduled_for_iso else None
-    except ValueError as exc:
+    except (ValueError, PermissionError) as exc:
         return {"ok": False, "error": str(exc)}
 
     with get_session() as session:
-        post = session.get(PostQueue, post_uuid)
+        post = session.execute(
+            select(PostQueue)
+            .join(SocialAccount, SocialAccount.id == PostQueue.account_id)
+            .where(PostQueue.id == post_uuid, SocialAccount.owner_sub == owner_sub)
+        ).scalar_one_or_none()
         if not post:
             return {"ok": False, "error": f"Queued post not found: {queue_id}"}
         if post.status not in {QueueStatus.PENDING_REVIEW, QueueStatus.APPROVED}:
@@ -395,12 +505,17 @@ def approve_or_reject_post(
         }
 
     try:
+        owner_sub = current_owner_sub()
         post_uuid = _parse_uuid(queue_id, "queue_id")
-    except ValueError as exc:
+    except (ValueError, PermissionError) as exc:
         return {"ok": False, "error": str(exc)}
 
     with get_session() as session:
-        post = session.get(PostQueue, post_uuid)
+        post = session.execute(
+            select(PostQueue)
+            .join(SocialAccount, SocialAccount.id == PostQueue.account_id)
+            .where(PostQueue.id == post_uuid, SocialAccount.owner_sub == owner_sub)
+        ).scalar_one_or_none()
         if not post:
             return {"ok": False, "error": f"Queued post not found: {queue_id}"}
 
@@ -429,3 +544,232 @@ def approve_or_reject_post(
             "status": post.status.value,
             "scheduled_for_utc": sched.isoformat() if sched else None,
         }
+
+
+def _page_bounds(limit: int, offset: int) -> tuple[int, int]:
+    """Validate bounded offset pagination shared by read-only MCP tools."""
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 100:
+        raise ValueError("limit must be an integer between 1 and 100.")
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError("offset must be a non-negative integer.")
+    return limit, offset
+
+
+@mcp.tool()
+def get_queued_post(queue_id: str) -> dict[str, Any]:
+    """Get one queued post by UUID, including status and safe publishing metadata.
+
+    Returns no OAuth credentials, provider tokens, storage keys, or internal database data.
+    """
+    try:
+        owner_sub = current_owner_sub()
+        post_uuid = _parse_uuid(queue_id, "queue_id")
+    except (ValueError, PermissionError) as exc:
+        return {"ok": False, "error": {"code": "invalid_argument", "message": str(exc)}}
+
+    with get_session() as session:
+        post = session.execute(
+            select(PostQueue)
+            .join(SocialAccount, SocialAccount.id == PostQueue.account_id)
+            .where(PostQueue.id == post_uuid, SocialAccount.owner_sub == owner_sub)
+        ).scalar_one_or_none()
+        if post is None:
+            return {
+                "ok": False,
+                "error": {"code": "not_found", "message": "Queued post was not found."},
+            }
+        scheduled = ensure_utc(post.scheduled_for_utc)
+        published = ensure_utc(post.published_at)
+        return {
+            "ok": True,
+            "data": {
+                "queue_id": str(post.id),
+                "account_id": str(post.account_id),
+                "platform": post.platform,
+                "handle": post.account.handle if post.account else None,
+                "title": post.title,
+                "caption": post.caption,
+                "media_url": post.media.public_url if post.media else None,
+                "media_type": post.media.media_type.value if post.media else None,
+                "status": post.status.value,
+                "scheduled_for_utc": scheduled.isoformat() if scheduled else None,
+                "published_at_utc": published.isoformat() if published else None,
+                "published_url": post.published_url,
+                "retry_count": post.retry_count,
+                "error_message": post.error_message,
+            },
+        }
+
+
+@mcp.tool()
+def list_staged_media(limit: int = 20, offset: int = 0) -> dict[str, Any]:
+    """List staged media using offset pagination (limit 1-100; offset >= 0).
+
+    Returns media metadata and public delivery URLs only; storage credentials and object keys
+    are never exposed. Use the returned media_id when validating or queuing a draft.
+    """
+    try:
+        owner_sub = current_owner_sub()
+        page_size, page_offset = _page_bounds(limit, offset)
+    except (ValueError, PermissionError) as exc:
+        return {"ok": False, "error": {"code": "invalid_argument", "message": str(exc)}}
+
+    with get_session() as session:
+        stmt = (
+            select(StagedMedia)
+            .where(StagedMedia.owner_sub == owner_sub)
+            .order_by(StagedMedia.created_at.desc(), StagedMedia.id.desc())
+            .offset(page_offset)
+            .limit(page_size + 1)
+        )
+        rows = session.execute(stmt).scalars().all()
+        has_more = len(rows) > page_size
+        items = rows[:page_size]
+        return {
+            "ok": True,
+            "data": [
+                {
+                    "media_id": str(item.id),
+                    "media_type": item.media_type.value,
+                    "mime_type": item.mime_type,
+                    "public_url": item.public_url,
+                    "file_size_bytes": item.file_size_bytes,
+                    "width": item.width,
+                    "height": item.height,
+                    "duration_seconds": item.duration_seconds,
+                    "created_at_utc": ensure_utc(item.created_at).isoformat(),
+                }
+                for item in items
+            ],
+            "pagination": {
+                "limit": page_size,
+                "offset": page_offset,
+                "has_more": has_more,
+                "next_offset": page_offset + page_size if has_more else None,
+            },
+        }
+
+
+@mcp.tool()
+def list_post_history(
+    status: str | None = None,
+    account_id: str | None = None,
+    limit: int = 20,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """List publishing history with optional status/account filters and offset pagination.
+
+    Status may be any queue status (including published, simulated, failed, and
+    reconciliation_required). Results are newest-first. This is operational history,
+    not provider analytics; platform metric snapshots are not fabricated.
+    """
+    try:
+        owner_sub = current_owner_sub()
+        page_size, page_offset = _page_bounds(limit, offset)
+        account_uuid = _parse_uuid(account_id, "account_id") if account_id else None
+        queue_status = QueueStatus(status.lower()) if status else None
+    except (ValueError, AttributeError, PermissionError) as exc:
+        return {"ok": False, "error": {"code": "invalid_argument", "message": str(exc)}}
+
+    with get_session() as session:
+        stmt = (
+            select(PostQueue)
+            .join(SocialAccount, SocialAccount.id == PostQueue.account_id)
+            .where(SocialAccount.owner_sub == owner_sub)
+        )
+        if queue_status is not None:
+            stmt = stmt.where(PostQueue.status == queue_status)
+        if account_uuid is not None:
+            stmt = stmt.where(PostQueue.account_id == account_uuid)
+        stmt = (
+            stmt.order_by(PostQueue.created_at.desc(), PostQueue.id.desc())
+            .offset(page_offset)
+            .limit(page_size + 1)
+        )
+        rows = session.execute(stmt).scalars().all()
+        has_more = len(rows) > page_size
+        items = rows[:page_size]
+        return {
+            "ok": True,
+            "data": [
+                {
+                    "queue_id": str(post.id),
+                    "account_id": str(post.account_id),
+                    "platform": post.platform,
+                    "handle": post.account.handle if post.account else None,
+                    "title": post.title,
+                    "caption": post.caption,
+                    "status": post.status.value,
+                    "scheduled_for_utc": (
+                        ensure_utc(post.scheduled_for_utc).isoformat()
+                        if post.scheduled_for_utc else None
+                    ),
+                    "published_at_utc": (
+                        ensure_utc(post.published_at).isoformat()
+                        if post.published_at else None
+                    ),
+                    "published_url": post.published_url,
+                    "retry_count": post.retry_count,
+                    "error_message": post.error_message,
+                }
+                for post in items
+            ],
+            "pagination": {
+                "limit": page_size,
+                "offset": page_offset,
+                "has_more": has_more,
+                "next_offset": page_offset + page_size if has_more else None,
+            },
+        }
+
+
+@mcp.tool()
+def cancel_queued_post(queue_id: str) -> dict[str, Any]:
+    """Cancel a post that has not started publishing.
+
+    Cancellation uses a row lock on PostgreSQL to race safely with worker claims.
+    Publishing and ambiguous posts cannot be cancelled.
+    """
+    try:
+        owner_sub = current_owner_sub()
+        post_uuid = _parse_uuid(queue_id, "queue_id")
+    except (ValueError, PermissionError) as exc:
+        return {"ok": False, "error": {"code": "invalid_argument", "message": str(exc)}}
+
+    with get_session() as session:
+        stmt = (
+            select(PostQueue)
+            .join(SocialAccount, SocialAccount.id == PostQueue.account_id)
+            .where(PostQueue.id == post_uuid, SocialAccount.owner_sub == owner_sub)
+        )
+        if session.get_bind().dialect.name == "postgresql":
+            stmt = stmt.with_for_update()
+        post = session.execute(stmt).scalar_one_or_none()
+        if post is None:
+            return {
+                "ok": False,
+                "error": {"code": "not_found", "message": "Queued post was not found."},
+            }
+        if post.status not in {QueueStatus.PENDING_REVIEW, QueueStatus.APPROVED}:
+            return {
+                "ok": False,
+                "error": {
+                    "code": "invalid_state",
+                    "message": f"Cannot cancel a post in {post.status.value!r} state.",
+                },
+            }
+        previous_status = post.status.value
+        post.status = QueueStatus.CANCELLED
+        post.error_message = None
+        log_audit(
+            session,
+            AuditActor.MCP_AI,
+            "cancel_queued_post",
+            queue_id=post.id,
+            details={"previous_status": previous_status},
+        )
+        return {"ok": True, "queue_id": str(post.id), "status": post.status.value}
+
+
+# Keep platform analytics handlers isolated from the core publishing workflow.
+register_analytics_tools(mcp)

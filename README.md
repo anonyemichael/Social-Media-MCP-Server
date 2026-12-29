@@ -9,7 +9,7 @@ It combines an MCP server, a FastAPI application, a review dashboard, PostgreSQL
 ## What it does
 
 - Connects social accounts through each platform's OAuth flow.
-- Stages image and video media in Cloudflare R2 or another S3-compatible object store.
+- Stages image and video media in Cloudflare R2 or another S3-compatible object store with SSRF-safe fetching, content inspection, strict download limits, and duplicate detection.
 - Validates drafts against platform-specific text and media requirements.
 - Places drafts in a human review queue before publishing.
 - Schedules approved posts for the publishing worker.
@@ -55,7 +55,7 @@ FastAPI / MCP server ---- Admin dashboard
 4. Review and approve or reject the post.
 5. The worker publishes approved posts when their scheduled time arrives.
 
-See [Architecture](docs/ARCHITECTURE.md) for component responsibilities and runtime boundaries.
+See [Architecture](docs/ARCHITECTURE.md) for component responsibilities, runtime boundaries, and media-storage security controls.
 
 ## Repository structure
 
@@ -167,9 +167,9 @@ The Compose stack includes PostgreSQL, a one-shot migration service, the API/MCP
 
 ## MCP tools
 
-The MCP server exposes tools for listing connected accounts and token health, staging media, validating drafts, adding posts to the review queue, listing and editing queued posts, and approving or rejecting posts.
+The MCP server exposes tools for listing connected accounts and token health, staging media, validating drafts, managing the review queue, and refreshing/reporting official platform analytics. Analytics snapshots preserve historical measurements without inventing unavailable metrics.
 
-Tool names and argument schemas are defined in `src/mcp_server.py`. Use the tool descriptions exposed by your MCP client as the authoritative interface.
+The interface includes account discovery, secure media staging, draft validation, review-queue management, safe post lookup, and paginated media/history reads. Tool names and argument schemas are defined in `src/mcp_server.py`. See the [MCP Tool Reference](docs/MCP_TOOL_REFERENCE.md) for the complete tool list, response contracts, safety rules, and workflow examples.
 
 ## Configuration and safety
 
@@ -189,6 +189,11 @@ Review `.env.example` for the complete list of supported settings. Do not switch
 
 - [Architecture](docs/ARCHITECTURE.md)
 - [Deployment Guide](docs/DEPLOYMENT.md)
+- [Analytics and Reporting](docs/ANALYTICS.md)
+- [Tenant Authorization](docs/TENANT_AUTHORIZATION.md)
+- [Platform API Compliance](docs/PLATFORM_COMPLIANCE.md)
+- [Performance and Scalability](docs/PERFORMANCE.md)
+- [Platform API Compliance](docs/PLATFORM_COMPLIANCE.md)
 - Publishing reliability: stale jobs with unknown outcomes require platform verification before retry; delivery is not exactly-once.
 
 ## License

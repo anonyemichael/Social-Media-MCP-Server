@@ -730,3 +730,113 @@ async def test_tiktok_rejects_untrusted_binary_upload_location(
         )
         with pytest.raises(PermanentPublishError, match="invalid video upload URL"):
             await adapter.publish("tok", account, post, sample_video, fake_storage)
+
+
+async def test_tiktok_direct_post_respects_creator_interaction_restrictions(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    sample_video: StagedMedia,
+    fake_storage: FakeStorage,
+) -> None:
+    account = seeded_accounts[Platform.TIKTOK]
+    post = _make_post(account, sample_video, caption="Respect creator controls")
+    adapter = TikTokAdapter(test_settings)
+    init_payload: dict[str, object] = {}
+
+    def capture_init(request: httpx.Request) -> httpx.Response:
+        init_payload.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "publish_id": "restricted_creator_post",
+                    "upload_url": "https://open-upload.tiktokapis.com/video/restricted",
+                },
+                "error": {"code": "ok"},
+            },
+        )
+
+    with respx.mock:
+        respx.post("https://open.tiktokapis.com/v2/post/publish/creator_info/query/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "privacy_level_options": ["SELF_ONLY"],
+                        "max_video_post_duration_sec": 300,
+                        "comment_disabled": True,
+                        "duet_disabled": True,
+                        "stitch_disabled": True,
+                    },
+                    "error": {"code": "ok"},
+                },
+            )
+        )
+        respx.post("https://open.tiktokapis.com/v2/post/publish/video/init/").mock(
+            side_effect=capture_init
+        )
+        respx.put("https://open-upload.tiktokapis.com/video/restricted").mock(
+            return_value=httpx.Response(201)
+        )
+        respx.post("https://open.tiktokapis.com/v2/post/publish/status/fetch/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "status": "PUBLISH_COMPLETE",
+                        "publicly_available_post_id": ["restricted_123"],
+                    },
+                    "error": {"code": "ok"},
+                },
+            )
+        )
+        result = await adapter.publish("tok", account, post, sample_video, fake_storage)
+
+    post_info = init_payload["post_info"]
+    assert post_info["privacy_level"] == "SELF_ONLY"
+    assert post_info["disable_comment"] is True
+    assert post_info["disable_duet"] is True
+    assert post_info["disable_stitch"] is True
+    assert result.platform_post_id == "restricted_123"
+
+
+def test_platform_scopes_do_not_claim_unimplemented_capabilities(
+    test_settings: Settings,
+) -> None:
+    instagram = InstagramAdapter(test_settings)
+    linkedin = LinkedInAdapter(test_settings)
+
+    # Facebook Login remains the active Instagram flow; Instagram Login is not
+    # silently substituted because it uses a separate product and token model.
+    assert "instagram_content_publish" in instagram.scopes
+    assert "instagram_business_content_publishing" not in instagram.scopes
+
+    # Organization publishing is not advertised until the app has the approved
+    # organization scope and the UI can select an authorized organization.
+    assert "w_member_social" in linkedin.scopes
+    assert "w_organization_social" not in linkedin.scopes
+
+
+def test_provider_compliance_errors_have_actionable_messages() -> None:
+    missing_scope = httpx.Response(
+        200,
+        json={"error": {"code": "scope_not_authorized", "message": "missing scope"}},
+    )
+    with pytest.raises(PermanentPublishError, match="required platform permission"):
+        raise_for_platform_response(missing_scope, "TikTok Direct Post")
+
+    unaudited = httpx.Response(
+        200,
+        json={
+            "error": {
+                "code": "unaudited_client_can_only_post_to_private_accounts",
+                "message": "audit pending",
+            }
+        },
+    )
+    with pytest.raises(PermanentPublishError, match="restricted.*private visibility"):
+        raise_for_platform_response(unaudited, "TikTok Direct Post")
+
+    denied = httpx.Response(403)
+    with pytest.raises(PermanentPublishError, match="API product.*approved scopes"):
+        raise_for_platform_response(denied, "LinkedIn create post")

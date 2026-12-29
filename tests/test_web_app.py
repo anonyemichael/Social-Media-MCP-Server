@@ -9,7 +9,15 @@ from urllib.parse import parse_qs, urlparse
 
 from fastapi.testclient import TestClient
 
-from src.db import Platform, PostQueue, QueueStatus, SocialAccount, get_session, utcnow
+from src.db import (
+    Platform,
+    PostQueue,
+    PublishAttempt,
+    QueueStatus,
+    SocialAccount,
+    get_session,
+    utcnow,
+)
 from src.mcp_server import queue_post_for_review
 from src.security import verify_signed_payload
 from src.web_app import create_app
@@ -209,6 +217,10 @@ def test_ambiguous_publish_requires_platform_check_before_retry(
         )
         session.add(post)
         session.flush()
+        session.add(PublishAttempt(
+            queue_id=post.id, attempt_number=1, idempotency_key="c" * 64,
+            state="ambiguous", started_at=utcnow(), finished_at=utcnow(),
+        ))
         queue_uuid = post.id
         queue_id = str(queue_uuid)
 
@@ -239,8 +251,10 @@ def test_ambiguous_publish_requires_platform_check_before_retry(
 
     with get_session() as session:
         saved = session.get(PostQueue, uuid.UUID(queue_id))
+        attempt = session.query(PublishAttempt).filter_by(queue_id=uuid.UUID(queue_id)).one()
         assert saved is not None
         assert saved.status == QueueStatus.APPROVED
+        assert attempt.state == "reconciled_absent"
 
 
 def test_ambiguous_publish_can_be_marked_published_after_verification(
@@ -258,6 +272,10 @@ def test_ambiguous_publish_can_be_marked_published_after_verification(
         )
         session.add(post)
         session.flush()
+        session.add(PublishAttempt(
+            queue_id=post.id, attempt_number=1, idempotency_key="d" * 64,
+            state="ambiguous", started_at=utcnow(), finished_at=utcnow(),
+        ))
         queue_id = str(post.id)
 
     app = create_app()
@@ -287,3 +305,72 @@ def test_ambiguous_publish_can_be_marked_published_after_verification(
         assert saved.platform_post_id == "tweet_123"
         assert saved.published_url == "https://x.com/example/status/tweet_123"
         assert saved.published_at is not None
+        attempt = session.query(PublishAttempt).filter_by(queue_id=uuid.UUID(queue_id)).one()
+        assert attempt.state == "published"
+        assert attempt.platform_post_id == "tweet_123"
+
+def test_dashboard_can_cancel_pending_post_with_csrf(
+    seeded_accounts: dict[Platform, SocialAccount],
+) -> None:
+    account = seeded_accounts[Platform.X]
+    with get_session() as session:
+        post = PostQueue(
+            account_id=account.id,
+            platform=Platform.X.value,
+            caption="Cancel from dashboard",
+            scheduled_for_utc=utcnow() + timedelta(hours=1),
+            status=QueueStatus.PENDING_REVIEW,
+        )
+        session.add(post)
+        session.flush()
+        queue_id = str(post.id)
+
+    with TestClient(create_app()) as client:
+        login_csrf = _extract_login_csrf(client.get("/login").text)
+        client.post(
+            "/login",
+            data={"admin_token": "test-admin-secret-token", "csrf_token": login_csrf},
+        )
+        dashboard = client.get("/dashboard?status=pending_review")
+        csrf = _extract_csrf(dashboard.text)
+        response = client.post(
+            f"/dashboard/posts/{queue_id}/cancel",
+            data={"csrf_token": csrf},
+        )
+        assert response.status_code == 200
+        assert "cancelled" in response.text
+
+    with get_session() as session:
+        saved = session.get(PostQueue, uuid.UUID(queue_id))
+        assert saved is not None
+        assert saved.status == QueueStatus.CANCELLED
+
+
+def test_dashboard_shows_real_queue_counts_and_recent_staged_media(
+    seeded_accounts: dict[Platform, SocialAccount], sample_image: object,
+) -> None:
+    account = seeded_accounts[Platform.X]
+    with get_session() as session:
+        session.add(PostQueue(
+            account_id=account.id,
+            platform=Platform.X.value,
+            caption="Dashboard count fixture",
+            scheduled_for_utc=utcnow(),
+            status=QueueStatus.PENDING_REVIEW,
+        ))
+
+    app = create_app()
+    with TestClient(app) as client:
+        login_csrf = _extract_login_csrf(client.get("/login").text)
+        client.post(
+            "/login",
+            data={"admin_token": "test-admin-secret-token", "csrf_token": login_csrf},
+        )
+        response = client.get("/dashboard?status=pending_review")
+        assert response.status_code == 200
+        assert "Dashboard count fixture" in response.text
+        assert "Recent media library" in response.text
+        assert "image/png" in response.text
+        assert "Needs review" in response.text
+        assert "Simulation mode enabled" in response.text
+        assert "name=\"csrf_token\"" in response.text

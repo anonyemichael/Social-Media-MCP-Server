@@ -9,7 +9,16 @@ import pytest
 import respx
 
 from src.config import Settings
-from src.db import Platform, PostQueue, QueueStatus, SocialAccount, ensure_utc, get_session, utcnow
+from src.db import (
+    Platform,
+    PostQueue,
+    PublishAttempt,
+    QueueStatus,
+    SocialAccount,
+    ensure_utc,
+    get_session,
+    utcnow,
+)
 from src.security import TokenCipher
 from src.worker import (
     _has_account_rate_capacity,
@@ -99,6 +108,8 @@ async def test_worker_transient_retry_and_permanent_failure(
         assert db_retry is not None
         assert db_retry.status == QueueStatus.APPROVED
         assert db_retry.retry_count == 1
+        attempt = session.query(PublishAttempt).filter_by(queue_id=retry_post.id).one()
+        assert attempt.state == "retryable"
         sched = ensure_utc(db_retry.scheduled_for_utc)
         assert sched is not None and sched > utcnow()
 
@@ -114,6 +125,8 @@ async def test_worker_transient_retry_and_permanent_failure(
         db_perm = session.get(PostQueue, perm_post.id)
         assert db_perm is not None
         assert db_perm.status == QueueStatus.FAILED
+        attempt = session.query(PublishAttempt).filter_by(queue_id=perm_post.id).one()
+        assert attempt.state == "permanent_failure"
         assert "403" in (db_perm.error_message or "")
 
 
@@ -233,6 +246,8 @@ async def test_worker_reconciles_read_timeout_after_request_may_have_reached_pla
         saved = session.get(PostQueue, post.id)
         assert saved is not None
         assert saved.status == QueueStatus.RECONCILIATION_REQUIRED
+        attempt = session.query(PublishAttempt).filter_by(queue_id=post.id).one()
+        assert attempt.state == "ambiguous"
         assert saved.retry_count == 0
         assert "may have accepted" in (saved.error_message or "")
 
@@ -264,3 +279,70 @@ async def test_rejected_refresh_token_deactivates_account_until_reconnected(
         assert saved_post is not None and saved_post.status == QueueStatus.FAILED
         assert saved_account is not None and saved_account.is_active is False
         assert "reconnect" in (saved_post.error_message or "").lower()
+
+
+
+def test_claim_is_single_use_for_one_due_job(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+) -> None:
+    from src.worker import claim_due_posts
+
+    post = _insert_post(seeded_accounts[Platform.X], status=QueueStatus.APPROVED)
+    first = claim_due_posts()
+    second = claim_due_posts()
+    assert post.id in first
+    assert post.id not in second
+
+
+
+@pytest.mark.asyncio
+async def test_active_persistent_attempt_suppresses_duplicate_worker_invocation(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    fake_storage: FakeStorage,
+    cipher: TokenCipher,
+) -> None:
+    from src.worker import process_claimed_post
+
+    post = _insert_post(seeded_accounts[Platform.X], status=QueueStatus.PUBLISHING)
+    with get_session() as session:
+        session.add(PublishAttempt(
+            queue_id=post.id,
+            attempt_number=1,
+            idempotency_key="e" * 64,
+            state="started",
+        ))
+
+    status = await process_claimed_post(
+        post.id, test_settings, fake_storage, cipher=cipher
+    )
+    assert status == QueueStatus.PUBLISHING
+    with get_session() as session:
+        attempts = session.query(PublishAttempt).filter_by(queue_id=post.id).all()
+        assert len(attempts) == 1
+        assert attempts[0].state == "started"
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_provider_server_error_is_not_automatically_retried(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    fake_storage: FakeStorage,
+    cipher: TokenCipher,
+) -> None:
+    live_settings = test_settings.model_copy(update={"dry_run": False, "max_retries": 2})
+    post = _insert_post(seeded_accounts[Platform.X], status=QueueStatus.APPROVED)
+    with respx.mock:
+        respx.post("https://api.x.com/2/tweets").mock(
+            return_value=httpx.Response(500, text="upstream error")
+        )
+        await run_tick(live_settings, fake_storage, cipher=cipher)
+
+    with get_session() as session:
+        saved = session.get(PostQueue, post.id)
+        attempt = session.query(PublishAttempt).filter_by(queue_id=post.id).one()
+        assert saved is not None
+        assert saved.status == QueueStatus.RECONCILIATION_REQUIRED
+        assert saved.retry_count == 0
+        assert attempt.state == "ambiguous"

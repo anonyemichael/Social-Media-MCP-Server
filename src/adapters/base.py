@@ -106,6 +106,33 @@ def raise_for_platform_response(
                                 f"{context} rejected the access token; "
                                 "reconnect the social account."
                             )
+                        if code == "scope_not_authorized":
+                            raise PermanentPublishError(
+                                f"{context} is missing a required platform permission. "
+                                "Ask the app administrator to enable the approved scope, "
+                                "then reconnect the account."
+                            )
+                        if code == "unaudited_client_can_only_post_to_private_accounts":
+                            raise PermanentPublishError(
+                                "TikTok Direct Posts are restricted to private visibility until "
+                                "the Content Posting API audit is passed."
+                            )
+                        if code == "privacy_level_option_mismatch":
+                            raise PermanentPublishError(
+                                "The configured TikTok visibility is unavailable for this creator. "
+                                "Choose a privacy level returned by the latest "
+                                "creator-info response."
+                            )
+                        if code == "url_ownership_unverified":
+                            raise PermanentPublishError(
+                                "TikTok rejected this media URL because its domain or URL prefix "
+                                "is not verified for this app."
+                            )
+                        if code in {"reached_active_user_cap", "spam_risk_too_many_posts"}:
+                            raise PermanentPublishError(
+                                "The platform's daily publishing limit has been reached. "
+                                "Wait until the limit resets before trying again."
+                            )
                         if error.get("is_transient") or any(
                             token in code
                             for token in ("rate_limit", "temporarily", "internal", "server")
@@ -124,6 +151,12 @@ def raise_for_platform_response(
     if resp.status_code == 401:
         raise TokenRefreshError(
             f"{context} rejected the access token; reconnect the social account."
+        )
+    if resp.status_code == 403:
+        raise PermanentPublishError(
+            f"{context} was denied by the platform (HTTP 403). Check that the app has "
+            "the required API product, approved scopes, and account permissions. "
+            "Reconnect only after the required access has been configured."
         )
     message = f"{context} failed (HTTP {resp.status_code})."
     if ambiguous_on_server_error and (resp.status_code == 408 or resp.status_code >= 500):

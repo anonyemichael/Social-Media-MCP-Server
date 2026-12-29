@@ -64,7 +64,14 @@ class LinkedInAdapter(BaseSocialAdapter):
             "client_id": self.settings.linkedin_client_id,
             "redirect_uri": redirect_uri,
             "state": state,
-            "scope": " ".join(self.scopes),
+            "scope": " ".join(
+                self.scopes
+                + (
+                    ("r_member_postAnalytics",)
+                    if self.settings.linkedin_analytics_enabled
+                    else ()
+                )
+            ),
         }
         return f"{AUTH_URL}?{urlencode(params)}"
 

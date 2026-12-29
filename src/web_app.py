@@ -15,7 +15,7 @@ from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, Respo
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from mcp.server.transport_security import TransportSecuritySettings
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import selectinload
 
 from src.adapters import get_adapter
@@ -25,8 +25,11 @@ from src.db import (
     AuditLog,
     Platform,
     PostQueue,
+    PublishAttempt,
     QueueStatus,
     SocialAccount,
+    StagedMedia,
+    WorkerHeartbeat,
     ensure_utc,
     get_engine,
     get_session,
@@ -34,6 +37,7 @@ from src.db import (
     utcnow,
 )
 from src.mcp_server import mcp
+from src.observability import RequestTimer, configure_logging, new_request_id, request_id_var
 from src.security import (
     AuthError,
     OAuthJWTVerifier,
@@ -44,6 +48,7 @@ from src.security import (
     verify_admin_token,
     verify_signed_payload,
 )
+from src.tenant import reset_authenticated_owner_sub, set_authenticated_owner_sub
 from src.validators import validate_post_content
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
@@ -131,6 +136,7 @@ def _serialize_post(post: PostQueue) -> dict[str, Any]:
         "scheduled_for_utc": sched.isoformat(timespec="minutes") if sched else "",
         "scheduled_input": sched.strftime("%Y-%m-%dT%H:%M") if sched else "",
         "status": post.status.value,
+        "priority": post.priority,
         "retry_count": post.retry_count,
         "platform_post_id": post.platform_post_id,
         "published_url": post.published_url,
@@ -141,6 +147,7 @@ def _serialize_post(post: PostQueue) -> dict[str, Any]:
 
 def create_app() -> FastAPI:
     settings = get_settings()
+    configure_logging(settings.log_level)
 
     # Ensure MCPServer accepts requests behind Caddy / public domain without 421 errors.
     # Create the ASGI app first so mcp.session_manager is initialized before lifespan runs.
@@ -165,6 +172,25 @@ def create_app() -> FastAPI:
         version="0.1.0",
         lifespan=app_lifespan,
     )
+
+    @app.middleware("http")
+    async def request_context_middleware(request: Request, call_next: Any) -> Response:
+        request_id = new_request_id(request.headers.get("x-request-id"))
+        context_token = request_id_var.set(request_id)
+        timer = RequestTimer()
+        try:
+            response = await call_next(request)
+            response.headers["X-Request-ID"] = request_id
+            logger.info(
+                "http_request_completed method=%s path=%s status_code=%s duration_ms=%s",
+                request.method,
+                request.url.path,
+                response.status_code,
+                timer.elapsed_ms(),
+            )
+            return response
+        finally:
+            request_id_var.reset(context_token)
 
     @app.middleware("http")
     async def security_headers_middleware(request: Request, call_next: Any) -> Response:
@@ -222,13 +248,45 @@ def create_app() -> FastAPI:
             # Avoid Starlette Mount 307 redirect when clients POST to /mcp without trailing slash
             if request.url.path == "/mcp":
                 request.scope["path"] = "/mcp/"
-        return await call_next(request)
+        owner_token = None
+        claims = getattr(request.state, "oauth_claims", None)
+        if isinstance(claims, dict):
+            subject = claims.get("sub")
+            if isinstance(subject, str) and subject:
+                owner_token = set_authenticated_owner_sub(subject)
+        try:
+            return await call_next(request)
+        finally:
+            if owner_token is not None:
+                reset_authenticated_owner_sub(owner_token)
 
     # --- Public Health & OAuth 2.1 Protected Resource Metadata (RFC 9728) ---
 
     @app.get("/")
     async def root() -> RedirectResponse:
         return RedirectResponse(url="/dashboard", status_code=302)
+
+    @app.get("/health/live")
+    async def health_live() -> dict[str, str]:
+        """Liveness probe: process is running; no dependency calls are made."""
+        return {"status": "alive"}
+
+    @app.get("/health/ready")
+    async def health_ready() -> Response:
+        """Readiness probe: require a successful database round trip."""
+        try:
+            with get_engine().connect() as conn:
+                conn.execute(text("SELECT 1"))
+        except Exception:
+            logger.exception("readiness_check_failed dependency=database")
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "database": False},
+            )
+        return JSONResponse(
+            status_code=200,
+            content={"status": "ready", "database": True},
+        )
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -245,6 +303,52 @@ def create_app() -> FastAPI:
             "database": db_ok,
             "dry_run": current_settings.dry_run,
             "auth_enabled": not current_settings.auth_disabled,
+        }
+
+    @app.get("/ops/metrics")
+    async def operational_metrics(
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> dict[str, Any]:
+        """Return safe operational counters; this endpoint is admin-authenticated."""
+        now = utcnow()
+        stale_before = now - timedelta(seconds=settings.worker_heartbeat_stale_seconds)
+        with get_session() as session:
+            queue_counts = {
+                status.value: int(count)
+                for status, count in session.execute(
+                    select(PostQueue.status, func.count(PostQueue.id)).group_by(
+                        PostQueue.status
+                    )
+                ).all()
+            }
+            attempt_counts = {
+                state: int(count)
+                for state, count in session.execute(
+                    select(PublishAttempt.state, func.count(PublishAttempt.id)).group_by(
+                        PublishAttempt.state
+                    )
+                ).all()
+            }
+            workers = session.execute(
+                select(WorkerHeartbeat).order_by(WorkerHeartbeat.worker_id)
+            ).scalars().all()
+            worker_status = [
+                {
+                    "worker_id": worker.worker_id,
+                    "last_seen_at": ensure_utc(worker.last_seen_at).isoformat(),
+                    "started_at": ensure_utc(worker.started_at).isoformat(),
+                    "processed_count": worker.processed_count,
+                    "last_error": worker.last_error,
+                    "healthy": ensure_utc(worker.last_seen_at) >= stale_before,
+                }
+                for worker in workers
+            ]
+        return {
+            "generated_at_utc": now.isoformat(),
+            "queue_by_status": queue_counts,
+            "publish_attempts_by_state": attempt_counts,
+            "workers": worker_status,
+            "worker_stale_after_seconds": settings.worker_heartbeat_stale_seconds,
         }
 
     @app.get("/.well-known/oauth-protected-resource")
@@ -339,6 +443,7 @@ def create_app() -> FastAPI:
         status: str = Query(default="pending_review"),
         connected: str | None = Query(default=None),
         error: str | None = Query(default=None),
+        page: int = Query(default=1, ge=1, le=10000),
         admin: dict[str, Any] = Depends(require_admin),
     ) -> Response:
         current_settings = get_settings()
@@ -360,8 +465,31 @@ def create_app() -> FastAPI:
                     select(PostQueue)
                     .options(selectinload(PostQueue.account), selectinload(PostQueue.media))
                     .where(PostQueue.status == active_status)
-                    .order_by(PostQueue.scheduled_for_utc.asc())
-                    .limit(100)
+                    .order_by(
+                        PostQueue.priority.desc(),
+                        PostQueue.scheduled_for_utc.asc(),
+                        PostQueue.created_at.asc(),
+                        PostQueue.id.asc(),
+                    )
+                    .offset((page - 1) * 50)
+                    .limit(51)
+                )
+                .scalars()
+                .all()
+            )
+            has_next = len(posts) > 50
+            posts = posts[:50]
+            queue_counts = dict(
+                session.execute(
+                    select(PostQueue.status, func.count(PostQueue.id))
+                    .group_by(PostQueue.status)
+                ).all()
+            )
+            recent_media = (
+                session.execute(
+                    select(StagedMedia)
+                    .order_by(StagedMedia.created_at.desc(), StagedMedia.id.desc())
+                    .limit(6)
                 )
                 .scalars()
                 .all()
@@ -387,6 +515,23 @@ def create_app() -> FastAPI:
                 "platforms": [p.value for p in Platform],
                 "accounts": account_cards,
                 "posts": post_cards,
+                "queue_counts": {
+                    status.value: int(queue_counts.get(status, 0))
+                    for status in QueueStatus
+                },
+                "recent_media": [
+                    {
+                        "id": str(media.id),
+                        "mime_type": media.mime_type,
+                        "media_type": media.media_type.value,
+                        "url": media.public_url,
+                        "created_at": ensure_utc(media.created_at).isoformat(),
+                    }
+                    for media in recent_media
+                ],
+                "page": page,
+                "has_previous": page > 1,
+                "has_next": has_next,
                 "csrf_token": admin["csrf"],
                 "dry_run": current_settings.dry_run,
                 "connected_msg": connected,
@@ -399,6 +544,7 @@ def create_app() -> FastAPI:
         request: Request,
         queue_id: str,
         csrf_token: str = Form(...),
+        tiktok_consent: str | None = Form(default=None),
         admin: dict[str, Any] = Depends(require_admin),
     ) -> Response:
         _verify_csrf(admin, csrf_token)
@@ -410,6 +556,14 @@ def create_app() -> FastAPI:
             )
             if not post:
                 raise HTTPException(status_code=404, detail="Post not found.")
+            if post.platform == Platform.TIKTOK.value and tiktok_consent != "confirmed":
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Confirm that this content should be sent to TikTok "
+                        "before approving Direct Post."
+                    ),
+                )
             if post.status != QueueStatus.PENDING_REVIEW:
                 raise HTTPException(
                     status_code=409, detail=f"Cannot approve post in status {post.status.value}."
@@ -420,7 +574,15 @@ def create_app() -> FastAPI:
                 AuditActor.WEB_ADMIN,
                 "post_approved",
                 queue_id=post.id,
-                details={"new_status": post.status.value},
+                details={
+                    "new_status": post.status.value,
+                    "tiktok_direct_post_consent": post.platform == Platform.TIKTOK.value,
+                    "tiktok_visibility_policy": (
+                        "configured_privacy_level_checked_against_creator_options"
+                        if post.platform == Platform.TIKTOK.value
+                        else None
+                    ),
+                },
             )
             card = _serialize_post(post)
         return templates.TemplateResponse(
@@ -490,6 +652,16 @@ def create_app() -> FastAPI:
                     detail="Only failed or reconciled posts can be retried.",
                 )
             reconciled = post.status == QueueStatus.RECONCILIATION_REQUIRED
+            if reconciled:
+                unresolved_attempts = session.execute(
+                    select(PublishAttempt).where(
+                        PublishAttempt.queue_id == post.id,
+                        PublishAttempt.state == "ambiguous",
+                    )
+                ).scalars().all()
+                for attempt in unresolved_attempts:
+                    attempt.state = "reconciled_absent"
+                    attempt.error_message = "Administrator verified no public post exists."
             post.status = QueueStatus.APPROVED
             post.retry_count = 0
             post.error_message = None
@@ -544,12 +716,62 @@ def create_app() -> FastAPI:
             post.published_url = normalized_url
             post.published_at = utcnow()
             post.error_message = None
+            unresolved_attempts = session.execute(
+                select(PublishAttempt).where(
+                    PublishAttempt.queue_id == post.id,
+                    PublishAttempt.state.in_({"started", "ambiguous"}),
+                ).order_by(PublishAttempt.attempt_number.desc())
+            ).scalars().all()
+            if unresolved_attempts:
+                attempt = unresolved_attempts[0]
+                attempt.state = "published"
+                attempt.finished_at = utcnow()
+                attempt.platform_post_id = normalized_post_id
+                attempt.published_url = normalized_url
+                attempt.error_message = "Administrator reconciled the provider publication."
             log_audit(
                 session,
                 AuditActor.WEB_ADMIN,
                 "post_marked_published_after_reconciliation",
                 queue_id=post.id,
                 details={"platform_post_id": normalized_post_id, "published_url": normalized_url},
+            )
+            card = _serialize_post(post)
+        return templates.TemplateResponse(
+            request, "_post_card.html", {"post": card, "csrf_token": admin["csrf"]}
+        )
+
+    @app.post("/dashboard/posts/{queue_id}/cancel", response_class=HTMLResponse)
+    async def dashboard_cancel(
+        request: Request,
+        queue_id: str,
+        csrf_token: str = Form(...),
+        admin: dict[str, Any] = Depends(require_admin),
+    ) -> Response:
+        _verify_csrf(admin, csrf_token)
+        with get_session() as session:
+            stmt = select(PostQueue).where(PostQueue.id == _parse_queue_uuid(queue_id)).options(
+                selectinload(PostQueue.account), selectinload(PostQueue.media)
+            )
+            if session.get_bind().dialect.name == "postgresql":
+                stmt = stmt.with_for_update()
+            post = session.execute(stmt).scalar_one_or_none()
+            if post is None:
+                raise HTTPException(status_code=404, detail="Post not found.")
+            if post.status not in {QueueStatus.PENDING_REVIEW, QueueStatus.APPROVED}:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"Cannot cancel a post in {post.status.value} state.",
+                )
+            previous_status = post.status.value
+            post.status = QueueStatus.CANCELLED
+            post.error_message = None
+            log_audit(
+                session,
+                AuditActor.WEB_ADMIN,
+                "cancel_queued_post",
+                queue_id=post.id,
+                details={"previous_status": previous_status},
             )
             card = _serialize_post(post)
         return templates.TemplateResponse(
@@ -564,6 +786,7 @@ def create_app() -> FastAPI:
         caption: str = Form(...),
         title: str = Form(default=""),
         scheduled_for_utc: str = Form(default=""),
+        priority: int = Form(default=0),
         admin: dict[str, Any] = Depends(require_admin),
     ) -> Response:
         _verify_csrf(admin, csrf_token)
@@ -588,19 +811,38 @@ def create_app() -> FastAPI:
             )
             if not validation.valid:
                 raise HTTPException(status_code=400, detail="; ".join(validation.errors))
+            if not 0 <= priority <= 100:
+                raise HTTPException(status_code=400, detail="Priority must be between 0 and 100.")
             post.caption = caption
             post.title = new_title
+            post.priority = priority
             if scheduled_for_utc.strip():
-                dt = datetime.fromisoformat(scheduled_for_utc.strip().replace("Z", "+00:00"))
+                try:
+                    dt = datetime.fromisoformat(scheduled_for_utc.strip().replace("Z", "+00:00"))
+                except ValueError as exc:
+                    raise HTTPException(
+                        status_code=400, detail="Enter a valid ISO date and time."
+                    ) from exc
                 if dt.tzinfo is None:
+                    # The dashboard field is explicitly labelled UTC; never use server-local time.
                     dt = dt.replace(tzinfo=UTC)
-                post.scheduled_for_utc = dt.astimezone(UTC)
+                dt = dt.astimezone(UTC)
+                if dt <= utcnow():
+                    raise HTTPException(
+                        status_code=400, detail="Scheduled time must be in the future."
+                    )
+                post.scheduled_for_utc = dt
             log_audit(
                 session,
                 AuditActor.WEB_ADMIN,
                 "edit_queued_post",
                 queue_id=post.id,
-                details={"caption_length": len(caption), "title": post.title},
+                details={
+                    "caption_length": len(caption),
+                    "title": post.title,
+                    "priority": post.priority,
+                    "scheduled_for_utc": ensure_utc(post.scheduled_for_utc).isoformat(),
+                },
             )
             card = _serialize_post(post)
         return templates.TemplateResponse(
@@ -643,10 +885,23 @@ def create_app() -> FastAPI:
     @app.get("/connect/{platform}")
     async def connect_platform(
         platform: str,
+        owner_sub: str | None = Query(default=None),
         admin: dict[str, Any] = Depends(require_admin),
     ) -> RedirectResponse:
         del admin
         current_settings = get_settings()
+        tenant_owner_sub = (owner_sub or current_settings.allowed_owner_sub).strip()
+        if (
+            not tenant_owner_sub
+            or len(tenant_owner_sub) > 255
+            or any(ord(char) < 32 for char in tenant_owner_sub)
+        ):
+            raise HTTPException(status_code=400, detail="A valid tenant subject is required.")
+        if (
+            not current_settings.multi_tenant_enabled
+            and tenant_owner_sub != current_settings.allowed_owner_sub
+        ):
+            raise HTTPException(status_code=403, detail="Tenant selection is disabled.")
         try:
             plat = Platform(platform.lower())
         except ValueError as exc:
@@ -656,7 +911,12 @@ def create_app() -> FastAPI:
         verifier, challenge = generate_pkce_pair()
         oauth_state = secrets.token_urlsafe(32)
         state_cookie = sign_payload(
-            {"state": oauth_state, "platform": plat.value, "verifier": verifier},
+            {
+                "state": oauth_state,
+                "platform": plat.value,
+                "verifier": verifier,
+                "owner_sub": tenant_owner_sub,
+            },
             secret=current_settings.session_secret,
             ttl_seconds=600,
         )
@@ -717,6 +977,20 @@ def create_app() -> FastAPI:
             resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
             return resp
 
+        tenant_owner_sub = str(state_data.get("owner_sub", "")).strip()
+        if (
+            not tenant_owner_sub
+            or len(tenant_owner_sub) > 255
+            or any(ord(char) < 32 for char in tenant_owner_sub)
+            or (
+                not current_settings.multi_tenant_enabled
+                and tenant_owner_sub != current_settings.allowed_owner_sub
+            )
+        ):
+            resp = RedirectResponse(url="/dashboard?error=invalid_oauth_tenant", status_code=303)
+            resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
+            return resp
+
         adapter = get_adapter(plat, current_settings)
         redirect_uri = current_settings.oauth_callback_url(plat.value)
         try:
@@ -739,6 +1013,7 @@ def create_app() -> FastAPI:
         with get_session() as session:
             existing = session.execute(
                 select(SocialAccount).where(
+                    SocialAccount.owner_sub == tenant_owner_sub,
                     SocialAccount.platform == plat,
                     SocialAccount.platform_user_id == auth_result.platform_user_id,
                 )
@@ -754,6 +1029,7 @@ def create_app() -> FastAPI:
                     existing.extra_metadata = auth_result.extra_metadata
             else:
                 account = SocialAccount(
+                    owner_sub=tenant_owner_sub,
                     platform=plat,
                     platform_user_id=auth_result.platform_user_id,
                     handle=auth_result.handle,
