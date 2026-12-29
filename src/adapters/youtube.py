@@ -148,7 +148,7 @@ class YouTubeAdapter(BaseSocialAdapter):
             raise_for_platform_response(
                 response,
                 "YouTube video binary upload",
-                ambiguous_on_server_error=True,
+                ambiguous_on_server_error=chunk_end_exclusive == total_size,
             )
 
             if response.status_code == 308:
