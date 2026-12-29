@@ -3,7 +3,7 @@
     <div class="row">
       <span class="badge badge-info">{{ post.platform }}</span>
       <strong>{{ post.handle }}</strong>
-      <span class="badge {% if post.status == 'published' %}badge-ok{% elif post.status in ['failed', 'rejected'] %}badge-err{% elif post.status in ['approved', 'publishing'] %}badge-warn{% elif post.status == 'simulated' %}badge-info{% else %}badge-info{% endif %}">
+      <span class="badge {% if post.status == 'published' %}badge-ok{% elif post.status in ['failed', 'rejected'] %}badge-err{% elif post.status in ['approved', 'publishing', 'reconciliation_required'] %}badge-warn{% elif post.status == 'simulated' %}badge-info{% else %}badge-info{% endif %}">
         {{ post.status }}
       </span>
     </div>
@@ -25,6 +25,9 @@
 
   {% if post.published_url %}
   <p class="muted">Published: <a style="color:var(--accent);" href="{{ post.published_url }}" target="_blank" rel="noopener">{{ post.published_url }}</a></p>
+  {% endif %}
+  {% if post.status == 'reconciliation_required' %}
+  <p class="muted" style="font-size:0.85rem;">The worker stopped with an unknown publishing outcome. Check the destination platform before retrying; automatic retry is disabled to prevent duplicate posts.</p>
   {% endif %}
   {% if post.error_message %}
   <p style="color:#fca5a5; font-size:0.85rem;">Error: {{ post.error_message }} (retries: {{ post.retry_count }})</p>
@@ -49,6 +52,12 @@
     <form hx-post="/dashboard/posts/{{ post.id }}/retry" hx-target="#post-{{ post.id }}" hx-swap="outerHTML">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <button class="btn btn-primary" type="submit">Retry Now</button>
+    </form>
+    {% elif post.status == 'reconciliation_required' %}
+    <form hx-post="/dashboard/posts/{{ post.id }}/retry" hx-target="#post-{{ post.id }}" hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label class="muted"><input type="checkbox" name="confirm_not_published" value="true" required> I checked the platform and confirmed this post was not published.</label>
+      <button class="btn btn-primary" type="submit">Retry after verification</button>
     </form>
     {% endif %}
 
