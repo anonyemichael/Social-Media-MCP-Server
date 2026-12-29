@@ -84,6 +84,8 @@ class Settings(BaseSettings):
             errors: list[str] = []
             if self.auth_disabled:
                 errors.append("AUTH_DISABLED must be false in production")
+            if self.allow_mcp_approval:
+                errors.append("ALLOW_MCP_APPROVAL must be false in production")
             if not self.cookie_secure:
                 errors.append("COOKIE_SECURE must be true in production")
             if not self.public_base_url.startswith("https://"):
