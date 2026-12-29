@@ -242,6 +242,10 @@ def _b64url_decode(data: str) -> bytes:
 
 def sign_payload(payload: dict[str, Any], secret: str, ttl_seconds: int = 86400) -> str:
     """Create a compact HMAC-SHA256 signed token carrying JSON payload + expiry."""
+    if len(secret) < 32:
+        raise SecurityError("SESSION_SECRET must contain at least 32 characters.")
+    if ttl_seconds <= 0:
+        raise SecurityError("Signed-token lifetime must be positive.")
     body = {**payload, "_exp": int(time.time()) + ttl_seconds}
     encoded = _b64url_encode(json.dumps(body, separators=(",", ":")).encode("utf-8"))
     sig = hmac.new(secret.encode("utf-8"), encoded.encode("ascii"), hashlib.sha256).digest()
@@ -250,7 +254,7 @@ def sign_payload(payload: dict[str, Any], secret: str, ttl_seconds: int = 86400)
 
 def verify_signed_payload(token: str, secret: str) -> dict[str, Any] | None:
     """Verify HMAC-SHA256 signed token and return payload if valid and unexpired."""
-    if not token or "." not in token:
+    if len(secret) < 32 or not token or "." not in token:
         return None
     try:
         encoded, sig_str = token.rsplit(".", 1)
