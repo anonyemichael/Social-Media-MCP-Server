@@ -143,6 +143,7 @@ async def test_instagram_container_poll_and_publish(
     acct = seeded_accounts[Platform.INSTAGRAM]
     post = _make_post(acct, sample_image, caption="IG post")
     adapter = InstagramAdapter(test_settings)
+    assert "pages_read_engagement" in adapter.scopes
     base = f"https://graph.facebook.com/{test_settings.meta_graph_api_version}"
     assert test_settings.meta_graph_api_version == "v27.0"
     seen_auth_params: dict[str, str] = {}
@@ -570,3 +571,65 @@ async def test_youtube_resumable_upload_resumes_from_acknowledged_byte_range(
 
     assert seen_ranges == ["bytes 0-15/26", "bytes 16-25/26"]
     assert response.json()["id"] == "resumed_video_1"
+
+
+@pytest.mark.asyncio
+async def test_x_small_image_uses_single_request_media_upload(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    sample_image: StagedMedia,
+    fake_storage: FakeStorage,
+) -> None:
+    account = seeded_accounts[Platform.X]
+    post = _make_post(account, sample_image, caption="Image post")
+    adapter = XTwitterAdapter(test_settings)
+    sample_image.mime_type = "image/jpeg"
+
+    with respx.mock:
+        image_upload = respx.post("https://api.x.com/2/media/upload").mock(
+            return_value=httpx.Response(200, json={"data": {"id": "image_media_1"}})
+        )
+        respx.post("https://api.x.com/2/tweets").mock(
+            return_value=httpx.Response(201, json={"data": {"id": "image_tweet_1"}})
+        )
+        result = await adapter.publish("tok", account, post, sample_image, fake_storage)
+
+    assert image_upload.called
+    assert result.platform_post_id == "image_tweet_1"
+
+
+@pytest.mark.asyncio
+async def test_linkedin_video_upload_requires_etag_for_every_part(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    sample_video: StagedMedia,
+    fake_storage: FakeStorage,
+) -> None:
+    account = seeded_accounts[Platform.LINKEDIN]
+    adapter = LinkedInAdapter(test_settings)
+    author_urn = adapter._author_urn(account)
+
+    with respx.mock:
+        respx.post("https://api.linkedin.com/rest/videos?action=initializeUpload").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "value": {
+                        "video": "urn:li:video:123",
+                        "uploadToken": "upload-token",
+                        "uploadInstructions": [
+                            {
+                                "firstByte": 0,
+                                "lastByte": sample_video.file_size_bytes - 1,
+                                "uploadUrl": "https://upload.linkedin.com/video/part/1",
+                            }
+                        ],
+                    }
+                },
+            )
+        )
+        respx.put("https://upload.linkedin.com/video/part/1").mock(
+            return_value=httpx.Response(201)
+        )
+        with pytest.raises(TransientPublishError, match="ETag"):
+            await adapter._upload_video("tok", author_urn, sample_video, fake_storage)
