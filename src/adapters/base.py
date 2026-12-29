@@ -96,6 +96,10 @@ def raise_for_platform_response(
                         code not in {"ok", "0", "200"}
                         or (message_text and code not in {"ok", "0", "200"})
                     ):
+                        if code in {"invalid_token", "token_expired", "access_token_expired"}:
+                            raise TokenRefreshError(
+                                f"{context} rejected the access token; reconnect the social account."
+                            )
                         if error.get("is_transient") or any(
                             token in code
                             for token in ("rate_limit", "temporarily", "internal", "server")
@@ -111,6 +115,10 @@ def raise_for_platform_response(
                 if isinstance(provider_errors, list) and provider_errors:
                     raise PermanentPublishError(f"{context} returned provider validation errors.")
         return
+    if resp.status_code == 401:
+        raise TokenRefreshError(
+            f"{context} rejected the access token; reconnect the social account."
+        )
     message = f"{context} failed (HTTP {resp.status_code})."
     if ambiguous_on_server_error and (resp.status_code == 408 or resp.status_code >= 500):
         raise PublishOutcomeUnknown(
