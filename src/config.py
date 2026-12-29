@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     max_media_bytes: int = Field(default=262_144_000, ge=1024)
 
     worker_poll_seconds: int = Field(default=15, ge=1, le=300)
+    worker_heartbeat_stale_seconds: int = Field(default=90, ge=15, le=900)
     max_posts_per_hour: int = Field(default=10, ge=1, le=1000)
     max_retries: int = Field(default=3, ge=0, le=10)
     publishing_stale_minutes: int = Field(default=45, ge=5, le=240)
