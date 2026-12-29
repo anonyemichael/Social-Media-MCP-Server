@@ -1,7 +1,7 @@
 """Regression tests for timezone-safe scheduling, queue priority and cancellation."""
 from __future__ import annotations
 
-from datetime import UTC, timedelta
+from datetime import UTC, timedelta, timezone
 
 from sqlalchemy import select
 
@@ -37,7 +37,7 @@ def test_schedule_request_is_idempotent(seeded_accounts):
 
 
 def test_schedule_timestamp_with_offset_normalizes_to_utc():
-    local_offset = UTC + timedelta(hours=5, minutes=30)
+    local_offset = timezone(timedelta(hours=5, minutes=30))
     local_time = (utcnow() + timedelta(hours=3)).astimezone(local_offset)
     parsed = _parse_future_iso(local_time.isoformat())
     assert parsed.tzinfo is not None
