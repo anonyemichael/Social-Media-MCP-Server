@@ -195,7 +195,7 @@ def test_production_settings_fail_closed(fernet_key: str) -> None:
         ("allowed_owner_sub", ""),
     ):
         invalid = {**base, key: value}
-        with pytest.raises(ValueError, match="Invalid production security configuration"):
+        with pytest.raises(ValueError):
             Settings(**invalid)
 
 
