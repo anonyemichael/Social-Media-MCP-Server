@@ -389,3 +389,44 @@ async def test_tiktok_video_chunk_upload_obeys_chunk_protocol(
     assert sum(item[0] for item in observed) == total_size
     assert all(item[0] == item[2] for item in observed)
     assert observed[-1][0] == 15 * 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_tiktok_oauth_requests_only_basic_profile_fields(
+    test_settings: Settings,
+) -> None:
+    adapter = TikTokAdapter(test_settings)
+    assert "video.publish" in adapter.scopes
+    assert "video.upload" not in adapter.scopes
+    assert "user.info.profile" not in adapter.scopes
+
+    with respx.mock:
+        respx.post("https://open.tiktokapis.com/v2/oauth/token/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "access_token": "access",
+                    "refresh_token": "refresh",
+                    "open_id": "open_123",
+                    "expires_in": 86400,
+                },
+            )
+        )
+        user_info = respx.get("https://open.tiktokapis.com/v2/user/info/").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "data": {"user": {"open_id": "open_123", "display_name": "Creator"}},
+                    "error": {"code": "ok"},
+                },
+            )
+        )
+        account = await adapter.exchange_code(
+            "authorization-code",
+            "pkce-verifier",
+            "https://example.com/connect/tiktok/callback",
+        )
+
+    assert account.platform_user_id == "open_123"
+    assert account.handle == "Creator"
+    assert user_info.calls.last.request.url.params["fields"] == "open_id,display_name"
