@@ -10,7 +10,7 @@ import uuid
 from datetime import timedelta
 
 import httpx
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import selectinload
 
 from src.adapters import get_adapter
@@ -126,17 +126,47 @@ def claim_due_posts(batch_size: int = 10) -> list[uuid.UUID]:
     return claimed_ids
 
 
-def _recent_publish_count(account_id: uuid.UUID) -> int:
+def _has_account_rate_capacity(
+    post_id: uuid.UUID,
+    account_id: uuid.UUID,
+    max_posts_per_hour: int,
+) -> bool:
+    """Reserve an hourly slot in deterministic claim order across worker replicas."""
     window_start = utcnow() - timedelta(hours=1)
     with get_session() as session:
-        count = session.execute(
+        account_stmt = select(SocialAccount).where(SocialAccount.id == account_id)
+        if session.get_bind().dialect.name == "postgresql":
+            account_stmt = account_stmt.with_for_update()
+        account = session.execute(account_stmt).scalar_one_or_none()
+        if account is None or not account.is_active:
+            return False
+
+        current = session.get(PostQueue, post_id)
+        if current is None or current.status != QueueStatus.PUBLISHING:
+            return False
+
+        published_count = session.execute(
             select(func.count(PostQueue.id)).where(
                 PostQueue.account_id == account_id,
                 PostQueue.status == QueueStatus.PUBLISHED,
                 PostQueue.published_at >= window_start,
             )
         ).scalar_one()
-        return int(count)
+        reserved_count = session.execute(
+            select(func.count(PostQueue.id)).where(
+                PostQueue.account_id == account_id,
+                PostQueue.status == QueueStatus.PUBLISHING,
+                PostQueue.updated_at >= window_start,
+                or_(
+                    PostQueue.updated_at < current.updated_at,
+                    and_(
+                        PostQueue.updated_at == current.updated_at,
+                        PostQueue.id <= current.id,
+                    ),
+                ),
+            )
+        ).scalar_one()
+        return int(published_count) + int(reserved_count) <= max_posts_per_hour
 
 
 async def process_claimed_post(
@@ -165,8 +195,9 @@ async def process_claimed_post(
         account_id = account.id
         platform = account.platform
 
-    # Rate-limit safety cap per account
-    if _recent_publish_count(account_id) >= settings.max_posts_per_hour:
+    # Reserve an hourly publishing slot; include in-flight claims to prevent
+    # concurrent workers from exceeding the per-account safety cap.
+    if not _has_account_rate_capacity(post_id, account_id, settings.max_posts_per_hour):
         with get_session() as session:
             post = session.get(PostQueue, post_id)
             if post:
