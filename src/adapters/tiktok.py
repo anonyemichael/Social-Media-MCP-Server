@@ -172,7 +172,8 @@ class TikTokAdapter(BaseSocialAdapter):
             expected_status = 201 if end == size - 1 else 206
             if response.status_code != expected_status:
                 raise TransientPublishError(
-                    "TikTok acknowledged an unexpected video chunk status; upload progress is uncertain."
+                    "TikTok acknowledged an unexpected video chunk status; "
+                    "upload progress is uncertain."
                 )
 
     async def publish(
@@ -228,7 +229,9 @@ class TikTokAdapter(BaseSocialAdapter):
                             "TikTok photo posts require PULL_FROM_URL and a verified media domain."
                         )
                     if media.mime_type not in {"image/jpeg", "image/webp"}:
-                        raise PermanentPublishError("TikTok photo posts support JPEG or WebP images.")
+                        raise PermanentPublishError(
+                            "TikTok photo posts support JPEG or WebP images."
+                        )
                     if media.file_size_bytes > 20 * 1024 * 1024:
                         raise PermanentPublishError("TikTok photos must not exceed 20 MB.")
                     photo_url = self._verified_media_url(storage, media)
