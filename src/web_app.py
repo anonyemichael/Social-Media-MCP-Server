@@ -465,6 +465,7 @@ def create_app() -> FastAPI:
         request: Request,
         queue_id: str,
         csrf_token: str = Form(...),
+        confirm_not_published: bool = Form(default=False),
         admin: dict[str, Any] = Depends(require_admin),
     ) -> Response:
         _verify_csrf(admin, csrf_token)
@@ -476,13 +477,25 @@ def create_app() -> FastAPI:
             )
             if not post:
                 raise HTTPException(status_code=404, detail="Post not found.")
-            if post.status != QueueStatus.FAILED:
-                raise HTTPException(status_code=409, detail="Only failed posts can be retried.")
+            if post.status == QueueStatus.RECONCILIATION_REQUIRED and not confirm_not_published:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Verify the destination platform and confirm the post was not published.",
+                )
+            if post.status not in {QueueStatus.FAILED, QueueStatus.RECONCILIATION_REQUIRED}:
+                raise HTTPException(status_code=409, detail="Only failed or reconciled posts can be retried.")
+            reconciled = post.status == QueueStatus.RECONCILIATION_REQUIRED
             post.status = QueueStatus.APPROVED
             post.retry_count = 0
             post.error_message = None
             post.scheduled_for_utc = utcnow()
-            log_audit(session, AuditActor.WEB_ADMIN, "post_retried", queue_id=post.id)
+            log_audit(
+                session,
+                AuditActor.WEB_ADMIN,
+                "post_retried_after_reconciliation" if reconciled else "post_retried",
+                queue_id=post.id,
+                details={"operator_confirmed_not_published": reconciled},
+            )
             card = _serialize_post(post)
         return templates.TemplateResponse(
             request, "_post_card.html", {"post": card, "csrf_token": admin["csrf"]}
