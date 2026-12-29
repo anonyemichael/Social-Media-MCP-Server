@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
 from src.adapters.base import (
@@ -18,7 +17,7 @@ from src.adapters.base import (
     raise_for_platform_response,
 )
 from src.db import MediaType, Platform, PostQueue, SocialAccount, StagedMedia, utcnow
-from src.storage import StorageBackend
+from src.storage import StorageBackend, read_storage_bytes
 
 AUTH_URL = "https://www.tiktok.com/v2/auth/authorize/"
 TOKEN_URL = "https://open.tiktokapis.com/v2/oauth/token/"
@@ -193,179 +192,175 @@ class TikTokAdapter(BaseSocialAdapter):
             "Content-Type": "application/json; charset=UTF-8",
         }
         mode = self.settings.tiktok_upload_mode
-        temp_path: Path | None = None
 
-        try:
-            async with self._client(timeout=180.0) as client:
-                creator = await self._creator_info(client, headers)
+        async with self._client(timeout=180.0) as client:
+            creator = await self._creator_info(client, headers)
+            if (
+                media.media_type == MediaType.VIDEO
+                and media.duration_seconds is not None
+                and creator.get("max_video_post_duration_sec") is not None
+                and media.duration_seconds > float(creator["max_video_post_duration_sec"])
+            ):
+                raise PermanentPublishError(
+                    "Video exceeds the maximum duration allowed by this TikTok creator account."
+                )
+
+            if media.media_type == MediaType.VIDEO:
+                if media.mime_type not in {
+                    "video/mp4",
+                    "video/quicktime",
+                    "video/webm",
+                }:
+                    raise PermanentPublishError(
+                        "TikTok video uploads support MP4, QuickTime MOV, or WebM."
+                    )
+                if media.file_size_bytes > 4 * 1024 * 1024 * 1024:
+                    raise PermanentPublishError("TikTok videos must not exceed 4 GB.")
+
+            if media.media_type == MediaType.IMAGE:
+                if media.width and media.width > 1080 or media.height and media.height > 1080:
+                    raise PermanentPublishError(
+                        "TikTok photo dimensions must not exceed 1080 pixels."
+                    )
+                if mode != "PULL_FROM_URL":
+                    raise PermanentPublishError(
+                        "TikTok photo posts require PULL_FROM_URL and a verified media domain."
+                    )
+                if media.mime_type not in {"image/jpeg", "image/webp"}:
+                    raise PermanentPublishError(
+                        "TikTok photo posts support JPEG or WebP images."
+                    )
+                if media.file_size_bytes > 20 * 1024 * 1024:
+                    raise PermanentPublishError("TikTok photos must not exceed 20 MB.")
+                photo_url = self._verified_media_url(storage, media)
+                init_payload = {
+                    "post_info": {
+                        "title": (post.title or post.caption)[:90],
+                        "description": post.caption[:2200],
+                        "privacy_level": self.settings.tiktok_privacy_level,
+                        "disable_comment": bool(creator.get("comment_disabled", False)),
+                    },
+                    "source_info": {
+                        "source": "PULL_FROM_URL",
+                        "photo_images": [photo_url],
+                        "photo_cover_index": 0,
+                    },
+                    "post_mode": "DIRECT_POST",
+                    "media_type": "PHOTO",
+                }
+                init_endpoint = "https://open.tiktokapis.com/v2/post/publish/content/init/"
+            elif media.media_type == MediaType.VIDEO:
+                if mode == "PULL_FROM_URL":
+                    source_info: dict[str, object] = {
+                        "source": "PULL_FROM_URL",
+                        "video_url": self._verified_media_url(storage, media),
+                    }
+                    video_bytes = b""
+                else:
+                    video_bytes = await read_storage_bytes(
+                        storage, media.r2_key, max_bytes=self.settings.max_media_bytes
+                    )
+                    if len(video_bytes) <= 0:
+                        raise PermanentPublishError("TikTok cannot upload an empty video.")
+                    if len(video_bytes) > 4 * 1024 * 1024 * 1024:
+                        raise PermanentPublishError("TikTok videos must not exceed 4 GB.")
+                    chunk_size = (
+                        len(video_bytes)
+                        if len(video_bytes) <= 64 * 1024 * 1024
+                        else 10 * 1024 * 1024
+                    )
+                    source_info = {
+                        "source": "FILE_UPLOAD",
+                        "video_size": len(video_bytes),
+                        "chunk_size": chunk_size,
+                        "total_chunk_count": len(video_bytes) // chunk_size,
+                    }
+                init_payload = {
+                    "post_info": {
+                        "title": post.caption[:2200],
+                        "privacy_level": self.settings.tiktok_privacy_level,
+                        "disable_duet": bool(creator.get("duet_disabled", False)),
+                        "disable_comment": bool(creator.get("comment_disabled", False)),
+                        "disable_stitch": bool(creator.get("stitch_disabled", False)),
+                    },
+                    "source_info": source_info,
+                }
+                init_endpoint = VIDEO_INIT_URL
+            else:
+                raise PermanentPublishError("TikTok media type is not supported.")
+
+            init_resp = await client.post(
+                init_endpoint, headers=headers, json=init_payload
+            )
+            raise_for_platform_response(
+                init_resp, "TikTok post initialization", ambiguous_on_server_error=True
+            )
+            init_data = init_resp.json().get("data", {})
+            publish_id = init_data.get("publish_id")
+            if not publish_id:
+                raise PermanentPublishError(
+                    "TikTok post initialization did not return a publish ID."
+                )
+
+            if media.media_type == MediaType.VIDEO and mode == "FILE_UPLOAD":
+                upload_url = init_data.get("upload_url")
+                parsed_upload_url = urlparse(str(upload_url or ""))
                 if (
-                    media.media_type == MediaType.VIDEO
-                    and media.duration_seconds is not None
-                    and creator.get("max_video_post_duration_sec") is not None
-                    and media.duration_seconds > float(creator["max_video_post_duration_sec"])
+                    parsed_upload_url.scheme != "https"
+                    or parsed_upload_url.username is not None
+                    or parsed_upload_url.password is not None
+                    or parsed_upload_url.port is not None
+                    or (parsed_upload_url.hostname or "").lower()
+                    != "open-upload.tiktokapis.com"
                 ):
                     raise PermanentPublishError(
-                        "Video exceeds the maximum duration allowed by this TikTok creator account."
+                        "TikTok returned an invalid video upload URL."
                     )
-
-                if media.media_type == MediaType.VIDEO:
-                    if media.mime_type not in {
-                        "video/mp4",
-                        "video/quicktime",
-                        "video/webm",
-                    }:
-                        raise PermanentPublishError(
-                            "TikTok video uploads support MP4, QuickTime MOV, or WebM."
-                        )
-                    if media.file_size_bytes > 4 * 1024 * 1024 * 1024:
-                        raise PermanentPublishError("TikTok videos must not exceed 4 GB.")
-
-                if media.media_type == MediaType.IMAGE:
-                    if media.width and media.width > 1080 or media.height and media.height > 1080:
-                        raise PermanentPublishError(
-                            "TikTok photo dimensions must not exceed 1080 pixels."
-                        )
-                    if mode != "PULL_FROM_URL":
-                        raise PermanentPublishError(
-                            "TikTok photo posts require PULL_FROM_URL and a verified media domain."
-                        )
-                    if media.mime_type not in {"image/jpeg", "image/webp"}:
-                        raise PermanentPublishError(
-                            "TikTok photo posts support JPEG or WebP images."
-                        )
-                    if media.file_size_bytes > 20 * 1024 * 1024:
-                        raise PermanentPublishError("TikTok photos must not exceed 20 MB.")
-                    photo_url = self._verified_media_url(storage, media)
-                    init_payload = {
-                        "post_info": {
-                            "title": (post.title or post.caption)[:90],
-                            "description": post.caption[:2200],
-                            "privacy_level": self.settings.tiktok_privacy_level,
-                            "disable_comment": bool(creator.get("comment_disabled", False)),
-                        },
-                        "source_info": {
-                            "source": "PULL_FROM_URL",
-                            "photo_images": [photo_url],
-                            "photo_cover_index": 0,
-                        },
-                        "post_mode": "DIRECT_POST",
-                        "media_type": "PHOTO",
-                    }
-                    init_endpoint = "https://open.tiktokapis.com/v2/post/publish/content/init/"
-                elif media.media_type == MediaType.VIDEO:
-                    if mode == "PULL_FROM_URL":
-                        source_info: dict[str, object] = {
-                            "source": "PULL_FROM_URL",
-                            "video_url": self._verified_media_url(storage, media),
-                        }
-                        video_bytes = b""
-                    else:
-                        temp_path = storage.download_to_temp(media.r2_key)
-                        video_bytes = temp_path.read_bytes()
-                        if len(video_bytes) <= 0:
-                            raise PermanentPublishError("TikTok cannot upload an empty video.")
-                        if len(video_bytes) > 4 * 1024 * 1024 * 1024:
-                            raise PermanentPublishError("TikTok videos must not exceed 4 GB.")
-                        chunk_size = (
-                            len(video_bytes)
-                            if len(video_bytes) <= 64 * 1024 * 1024
-                            else 10 * 1024 * 1024
-                        )
-                        source_info = {
-                            "source": "FILE_UPLOAD",
-                            "video_size": len(video_bytes),
-                            "chunk_size": chunk_size,
-                            "total_chunk_count": len(video_bytes) // chunk_size,
-                        }
-                    init_payload = {
-                        "post_info": {
-                            "title": post.caption[:2200],
-                            "privacy_level": self.settings.tiktok_privacy_level,
-                            "disable_duet": bool(creator.get("duet_disabled", False)),
-                            "disable_comment": bool(creator.get("comment_disabled", False)),
-                            "disable_stitch": bool(creator.get("stitch_disabled", False)),
-                        },
-                        "source_info": source_info,
-                    }
-                    init_endpoint = VIDEO_INIT_URL
-                else:
-                    raise PermanentPublishError("TikTok media type is not supported.")
-
-                init_resp = await client.post(
-                    init_endpoint, headers=headers, json=init_payload
-                )
-                raise_for_platform_response(
-                    init_resp, "TikTok post initialization", ambiguous_on_server_error=True
-                )
-                init_data = init_resp.json().get("data", {})
-                publish_id = init_data.get("publish_id")
-                if not publish_id:
-                    raise PermanentPublishError(
-                        "TikTok post initialization did not return a publish ID."
-                    )
-
-                if media.media_type == MediaType.VIDEO and mode == "FILE_UPLOAD":
-                    upload_url = init_data.get("upload_url")
-                    parsed_upload_url = urlparse(str(upload_url or ""))
-                    if (
-                        parsed_upload_url.scheme != "https"
-                        or parsed_upload_url.username is not None
-                        or parsed_upload_url.password is not None
-                        or parsed_upload_url.port is not None
-                        or (parsed_upload_url.hostname or "").lower()
-                        != "open-upload.tiktokapis.com"
-                    ):
-                        raise PermanentPublishError(
-                            "TikTok returned an invalid video upload URL."
-                        )
-                    await self._upload_video_chunks(
-                        client, str(upload_url), video_bytes, media.mime_type
-                    )
-
-                async def check_status() -> tuple[str, dict[str, object]]:
-                    st_resp = await client.post(
-                        PUBLISH_STATUS_URL,
-                        headers=headers,
-                        json={"publish_id": publish_id},
-                    )
-                    raise_for_platform_response(st_resp, "TikTok publish status")
-                    payload = st_resp.json()
-                    status = payload.get("data", {}).get("status", "PROCESSING_UPLOAD")
-                    return str(status), payload
-
-                final_payload = await poll_until_ready(
-                    check_status,
-                    ready_states={"PUBLISH_COMPLETE"},
-                    failed_states={"FAILED", "SEND_TO_USER_INBOX"},
-                    timeout_seconds=self.settings.media_poll_timeout_seconds,
-                    context="TikTok direct post",
+                await self._upload_video_chunks(
+                    client, str(upload_url), video_bytes, media.mime_type
                 )
 
-            post_data = final_payload.get("data", {})
-            post_ids = (
-                post_data.get("publicaly_available_post_id")
-                or post_data.get("publicly_available_post_id")
-                or []
+            async def check_status() -> tuple[str, dict[str, object]]:
+                st_resp = await client.post(
+                    PUBLISH_STATUS_URL,
+                    headers=headers,
+                    json={"publish_id": publish_id},
+                )
+                raise_for_platform_response(st_resp, "TikTok publish status")
+                payload = st_resp.json()
+                status = payload.get("data", {}).get("status", "PROCESSING_UPLOAD")
+                return str(status), payload
+
+            final_payload = await poll_until_ready(
+                check_status,
+                ready_states={"PUBLISH_COMPLETE"},
+                failed_states={"FAILED", "SEND_TO_USER_INBOX"},
+                timeout_seconds=self.settings.media_poll_timeout_seconds,
+                context="TikTok direct post",
             )
-            resolved_id = str(post_ids[0]) if post_ids else ""
-            if not resolved_id:
-                raise PublishOutcomeUnknown(
-                    "TikTok reported completion but did not return a public post ID."
-                )
-            username = str(creator.get("creator_username") or "").strip().lstrip("@")
-            if not username and account.handle.startswith("@"):
-                username = account.handle.lstrip("@")
-            content_type = "photo" if media.media_type == MediaType.IMAGE else "video"
-            content_url = (
-                f"https://www.tiktok.com/@{username}/{content_type}/{resolved_id}"
-                if username
-                else None
+
+        post_data = final_payload.get("data", {})
+        post_ids = (
+            post_data.get("publicaly_available_post_id")
+            or post_data.get("publicly_available_post_id")
+            or []
+        )
+        resolved_id = str(post_ids[0]) if post_ids else ""
+        if not resolved_id:
+            raise PublishOutcomeUnknown(
+                "TikTok reported completion but did not return a public post ID."
             )
-            return PublishResult(
-                platform_post_id=resolved_id,
-                published_url=content_url,
-                raw_response=final_payload,
-            )
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+        username = str(creator.get("creator_username") or "").strip().lstrip("@")
+        if not username and account.handle.startswith("@"):
+            username = account.handle.lstrip("@")
+        content_type = "photo" if media.media_type == MediaType.IMAGE else "video"
+        content_url = (
+            f"https://www.tiktok.com/@{username}/{content_type}/{resolved_id}"
+            if username
+            else None
+        )
+        return PublishResult(
+            platform_post_id=resolved_id,
+            published_url=content_url,
+            raw_response=final_payload,
+        )

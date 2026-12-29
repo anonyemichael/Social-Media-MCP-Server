@@ -35,6 +35,7 @@ from sqlalchemy.orm import (
     relationship,
     sessionmaker,
 )
+from sqlalchemy.pool import NullPool
 
 
 def utcnow() -> datetime:
@@ -84,6 +85,17 @@ class AuditActor(StrEnum):
     MCP_AI = "mcp_ai"
     WEB_ADMIN = "web_admin"
     WORKER = "worker"
+    CRON = "cron"
+    QUEUE = "queue"
+
+
+class OutboxStatus(StrEnum):
+    PENDING = "pending"
+    ENQUEUED = "enqueued"
+    PROCESSING = "processing"
+    COMPLETED = "completed"
+    DEAD_LETTER = "dead_letter"
+    CANCELLED = "cancelled"
 
 
 class Base(DeclarativeBase):
@@ -245,6 +257,44 @@ class PublishAttempt(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class PublishOutbox(Base):
+    """Transactional outbox record bridging PostgreSQL commits to Cloudflare Queues."""
+
+    __tablename__ = "publish_outbox"
+    __table_args__ = (
+        UniqueConstraint("idempotency_key", name="uq_publish_outbox_idempotency_key"),
+        Index("ix_publish_outbox_status_available", "status", "available_at"),
+        Index("ix_publish_outbox_queue_status", "queue_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    queue_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("post_queue.id", ondelete="CASCADE"), nullable=False
+    )
+    idempotency_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False, default="publish_post")
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONType, nullable=False, default=dict)
+    status: Mapped[OutboxStatus] = mapped_column(
+        Enum(OutboxStatus, name="outbox_status_enum", native_enum=False, length=24),
+        nullable=False,
+        default=OutboxStatus.PENDING,
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    available_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    enqueued_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    queue_message_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, onupdate=utcnow
+    )
+
+
 class WorkerHeartbeat(Base):
     """Last-seen and aggregate counters for one worker process."""
 
@@ -298,6 +348,7 @@ def log_audit(
 
 _engine: Engine | None = None
 _session_factory: sessionmaker[Session] | None = None
+_configured_database_url: str | None = None
 
 
 def create_db_engine(
@@ -307,15 +358,20 @@ def create_db_engine(
     max_overflow: int = 5,
     pool_timeout: int = 30,
     pool_recycle: int = 1800,
+    use_null_pool: bool = False,
 ) -> Engine:
-    """Create an engine with bounded production pooling and SQLite-safe defaults."""
+    """Create an engine with bounded production pooling and SQLite/Workers-safe defaults."""
     connect_args: dict[str, Any] = {}
+    is_sqlite = database_url.startswith("sqlite")
     engine_options: dict[str, Any] = {
-        "pool_pre_ping": not database_url.startswith("sqlite"),
+        "pool_pre_ping": not is_sqlite and not use_null_pool,
         "connect_args": connect_args,
     }
-    if database_url.startswith("sqlite"):
+    if is_sqlite:
         connect_args["check_same_thread"] = False
+    elif use_null_pool:
+        # Ideal when Hyperdrive handles connection pooling externally.
+        engine_options["poolclass"] = NullPool
     else:
         engine_options.update(
             pool_size=pool_size,
@@ -334,16 +390,21 @@ def configure_database(
     max_overflow: int = 5,
     pool_timeout: int = 30,
     pool_recycle: int = 1800,
+    use_null_pool: bool = False,
 ) -> sessionmaker[Session]:
     """Initialize global engine and session factory (used at startup and in tests)."""
-    global _engine, _session_factory
+    global _engine, _session_factory, _configured_database_url
+    if _engine is not None and _configured_database_url != database_url:
+        _engine.dispose()
     _engine = create_db_engine(
         database_url,
         pool_size=pool_size,
         max_overflow=max_overflow,
         pool_timeout=pool_timeout,
         pool_recycle=pool_recycle,
+        use_null_pool=use_null_pool,
     )
+    _configured_database_url = database_url
     _session_factory = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False)
     return _session_factory
 
@@ -360,6 +421,7 @@ def get_engine() -> Engine:
             max_overflow=settings.db_max_overflow,
             pool_timeout=settings.db_pool_timeout_seconds,
             pool_recycle=settings.db_pool_recycle_seconds,
+            use_null_pool=settings.db_use_null_pool,
         )
     assert _engine is not None
     return _engine
@@ -377,6 +439,7 @@ def get_session_factory() -> sessionmaker[Session]:
             max_overflow=settings.db_max_overflow,
             pool_timeout=settings.db_pool_timeout_seconds,
             pool_recycle=settings.db_pool_recycle_seconds,
+            use_null_pool=settings.db_use_null_pool,
         )
     assert _session_factory is not None
     return _session_factory

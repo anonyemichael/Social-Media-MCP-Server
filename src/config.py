@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 from cryptography.fernet import Fernet
@@ -47,14 +47,19 @@ class Settings(BaseSettings):
     s3_region: str = "auto"
     s3_public_base_url: str = ""
     s3_presigned_url_ttl_seconds: int = Field(default=3600, ge=60, le=604800)
+    r2_public_base_url: str = ""
+    media_verifier_url: str = ""
+    media_verifier_token: str = ""
     max_media_bytes: int = Field(default=262_144_000, ge=1024)
 
+    execution_mode: Literal["polling", "cloudflare_queues"] = "polling"
     worker_poll_seconds: int = Field(default=15, ge=1, le=300)
     worker_concurrency: int = Field(default=4, ge=1, le=32)
     db_pool_size: int = Field(default=5, ge=1, le=50)
     db_max_overflow: int = Field(default=5, ge=0, le=100)
     db_pool_timeout_seconds: int = Field(default=30, ge=1, le=300)
     db_pool_recycle_seconds: int = Field(default=1800, ge=60, le=86400)
+    db_use_null_pool: bool = False
     worker_heartbeat_stale_seconds: int = Field(default=90, ge=15, le=900)
     max_posts_per_hour: int = Field(default=10, ge=1, le=1000)
     max_retries: int = Field(default=3, ge=0, le=10)
@@ -96,9 +101,26 @@ class Settings(BaseSettings):
             raise ValueError("TIKTOK_VERIFIED_DOMAIN must be a hostname only")
         return domain
 
-    @field_validator("public_base_url", "s3_public_base_url")
+    @field_validator("public_base_url", "s3_public_base_url", "r2_public_base_url")
     @classmethod
     def strip_trailing_slash(cls, value: str) -> str:
+        return value.rstrip("/")
+
+    @field_validator("media_verifier_url")
+    @classmethod
+    def validate_media_verifier_url(cls, value: str) -> str:
+        if not value:
+            return value
+        parsed = urlparse(value)
+        if (
+            parsed.scheme != "https"
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
+        ):
+            raise ValueError("MEDIA_VERIFIER_URL must be an absolute HTTPS URL")
         return value.rstrip("/")
 
     @field_validator("oauth_issuer_url", "oauth_jwks_url")
@@ -118,7 +140,7 @@ class Settings(BaseSettings):
             raise ValueError("OAuth issuer and JWKS URLs must be absolute HTTPS URLs")
         return value
 
-    @field_validator("s3_public_base_url")
+    @field_validator("s3_public_base_url", "r2_public_base_url")
     @classmethod
     def validate_s3_public_base_url(cls, value: str) -> str:
         if not value:
@@ -166,7 +188,7 @@ class Settings(BaseSettings):
                 errors.append("COOKIE_SECURE must be true in production")
             if not self.public_base_url.startswith("https://"):
                 errors.append("PUBLIC_BASE_URL must use HTTPS in production")
-            if not self.s3_public_base_url:
+            if not self.s3_public_base_url and not self.r2_public_base_url:
                 errors.append(
                     "S3_PUBLIC_BASE_URL must be configured in production to avoid "
                     "exposing private object-store endpoints"
@@ -231,7 +253,25 @@ class Settings(BaseSettings):
         return f"{self.public_base_url}/connect/{platform}/callback"
 
 
+_settings_provider: Any = None
+
+
+def set_settings_provider(provider: Any) -> None:
+    """Register a dynamic settings provider (used by Cloudflare Workers runtime)."""
+    global _settings_provider
+    _settings_provider = provider
+
+
 @lru_cache(maxsize=1)
-def get_settings() -> Settings:
-    """Return cached Settings instance."""
+def _cached_settings() -> Settings:
     return Settings()
+
+
+def get_settings() -> Settings:
+    """Return active Settings instance (Worker override if registered, else cached env)."""
+    if _settings_provider is not None:
+        return _settings_provider()
+    return _cached_settings()
+
+
+get_settings.cache_clear = _cached_settings.cache_clear  # type: ignore[attr-defined]

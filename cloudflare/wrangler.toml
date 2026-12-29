@@ -1,0 +1,101 @@
+name = "social-media-mcp-server"
+main = "worker.py"
+compatibility_date = "2026-12-29"
+compatibility_flags = ["python_workers"]
+workers_dev = true
+preview_urls = false
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[[hyperdrive]]
+binding = "HYPERDRIVE"
+id = "REPLACE_WITH_HYPERDRIVE_CONFIG_ID"
+
+[[r2_buckets]]
+binding = "MEDIA_BUCKET"
+bucket_name = "social-media-mcp"
+
+[[queues.producers]]
+binding = "PUBLISH_QUEUE"
+queue = "social-media-mcp-publish"
+
+[[queues.consumers]]
+queue = "social-media-mcp-publish"
+max_batch_size = 5
+max_batch_timeout = 5
+max_retries = 3
+dead_letter_queue = "social-media-mcp-publish-dlq"
+
+[[queues.consumers]]
+queue = "social-media-mcp-publish-dlq"
+max_batch_size = 10
+max_batch_timeout = 30
+max_retries = 1
+
+[triggers]
+crons = ["* * * * *", "0 3 * * *"]
+
+[vars]
+ENVIRONMENT = "production"
+EXECUTION_MODE = "cloudflare_queues"
+DB_USE_NULL_POOL = "true"
+COOKIE_SECURE = "true"
+DRY_RUN = "true"
+AUTH_DISABLED = "false"
+ALLOW_MCP_APPROVAL = "false"
+
+[limits]
+cpu_ms = 30000
+
+[env.preview]
+name = "social-media-mcp-server-preview"
+workers_dev = true
+
+[env.preview.observability]
+enabled = true
+
+[env.preview.observability.traces]
+enabled = true
+
+[[env.preview.hyperdrive]]
+binding = "HYPERDRIVE"
+id = "REPLACE_WITH_PREVIEW_HYPERDRIVE_CONFIG_ID"
+
+[[env.preview.r2_buckets]]
+binding = "MEDIA_BUCKET"
+bucket_name = "social-media-mcp-preview"
+
+[[env.preview.queues.producers]]
+binding = "PUBLISH_QUEUE"
+queue = "social-media-mcp-publish-preview"
+
+[[env.preview.queues.consumers]]
+queue = "social-media-mcp-publish-preview"
+max_batch_size = 5
+max_batch_timeout = 5
+max_retries = 3
+dead_letter_queue = "social-media-mcp-publish-preview-dlq"
+
+[[env.preview.queues.consumers]]
+queue = "social-media-mcp-publish-preview-dlq"
+max_batch_size = 10
+max_batch_timeout = 30
+max_retries = 1
+
+[env.preview.triggers]
+crons = ["* * * * *", "0 3 * * *"]
+
+[env.preview.vars]
+ENVIRONMENT = "staging"
+PUBLIC_DOMAIN = "social-media-mcp-server-preview.anonyemichael6.workers.dev"
+PUBLIC_BASE_URL = "https://social-media-mcp-server-preview.anonyemichael6.workers.dev"
+EXECUTION_MODE = "cloudflare_queues"
+DB_USE_NULL_POOL = "true"
+COOKIE_SECURE = "true"
+DRY_RUN = "true"
+AUTH_DISABLED = "false"
+ALLOW_MCP_APPROVAL = "false"

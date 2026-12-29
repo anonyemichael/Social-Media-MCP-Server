@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from pathlib import Path
 from urllib.parse import urlencode, urlparse
 
 import httpx
@@ -19,7 +18,7 @@ from src.adapters.base import (
     raise_for_platform_response,
 )
 from src.db import Platform, PostQueue, SocialAccount, StagedMedia, utcnow
-from src.storage import StorageBackend
+from src.storage import StorageBackend, read_storage_bytes
 
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -199,81 +198,77 @@ class YouTubeAdapter(BaseSocialAdapter):
         if media is None:
             raise PermanentPublishError("YouTube requires a staged video file.")
 
-        temp_path: Path | None = None
-        try:
-            temp_path = storage.download_to_temp(media.r2_key)
-            file_bytes = temp_path.read_bytes()
-            metadata = {
-                "snippet": {
-                    "title": (post.title or "Untitled Video")[:100],
-                    "description": post.caption[:5000],
-                    "categoryId": "22",
-                },
-                "status": {
-                    "privacyStatus": self.settings.youtube_privacy_status,
-                },
-            }
+        file_bytes = await read_storage_bytes(
+            storage, media.r2_key, max_bytes=self.settings.max_media_bytes
+        )
+        metadata = {
+            "snippet": {
+                "title": (post.title or "Untitled Video")[:100],
+                "description": post.caption[:5000],
+                "categoryId": "22",
+            },
+            "status": {
+                "privacyStatus": self.settings.youtube_privacy_status,
+            },
+        }
 
-            async with self._client(timeout=180.0) as client:
-                try:
-                    init_resp = await client.post(
-                        UPLOAD_URL,
-                        params={"uploadType": "resumable", "part": "snippet,status"},
-                        headers={
-                            "Authorization": f"Bearer {access_token}",
-                            "Content-Type": "application/json; charset=UTF-8",
-                            "X-Upload-Content-Length": str(len(file_bytes)),
-                            "X-Upload-Content-Type": media.mime_type,
-                        },
-                        json=metadata,
-                    )
-                except (httpx.ReadTimeout, httpx.WriteTimeout) as exc:
-                    raise TransientPublishError(
-                        "YouTube upload session initialization timed out before media upload."
-                    ) from exc
-                raise_for_platform_response(init_resp, "YouTube resumable upload init")
-                upload_uri = init_resp.headers.get("location")
-                if not upload_uri:
-                    raise PermanentPublishError(
-                        "YouTube resumable upload init did not return a Location header."
-                    )
-                parsed_upload_uri = urlparse(upload_uri)
-                if (
-                    parsed_upload_uri.scheme != "https"
-                    or parsed_upload_uri.hostname
-                    not in {"www.googleapis.com", "youtube.googleapis.com"}
-                    or parsed_upload_uri.username is not None
-                    or parsed_upload_uri.password is not None
-                    or parsed_upload_uri.port is not None
-                ):
-                    raise PermanentPublishError(
-                        "YouTube returned an invalid resumable upload URL."
-                    )
-
-                try:
-                    put_resp = await self._upload_resumable(
-                        client,
-                        upload_uri,
-                        access_token,
-                        file_bytes,
-                        media.mime_type,
-                    )
-                except (httpx.ReadTimeout, httpx.WriteTimeout) as exc:
-                    raise PublishOutcomeUnknown(
-                        "YouTube upload timed out; the remote upload outcome is unknown."
-                    ) from exc
-                data = put_resp.json()
-
-            video_id = str(data.get("id", ""))
-            if not video_id:
-                raise PublishOutcomeUnknown(
-                    "YouTube may have created the video but returned no video ID."
+        async with self._client(timeout=180.0) as client:
+            try:
+                init_resp = await client.post(
+                    UPLOAD_URL,
+                    params={"uploadType": "resumable", "part": "snippet,status"},
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Content-Type": "application/json; charset=UTF-8",
+                        "X-Upload-Content-Length": str(len(file_bytes)),
+                        "X-Upload-Content-Type": media.mime_type,
+                    },
+                    json=metadata,
                 )
-            return PublishResult(
-                platform_post_id=video_id,
-                published_url=f"https://www.youtube.com/watch?v={video_id}",
-                raw_response=data,
+            except (httpx.ReadTimeout, httpx.WriteTimeout) as exc:
+                raise TransientPublishError(
+                    "YouTube upload session initialization timed out before media upload."
+                ) from exc
+            raise_for_platform_response(init_resp, "YouTube resumable upload init")
+            upload_uri = init_resp.headers.get("location")
+            if not upload_uri:
+                raise PermanentPublishError(
+                    "YouTube resumable upload init did not return a Location header."
+                )
+            parsed_upload_uri = urlparse(upload_uri)
+            if (
+                parsed_upload_uri.scheme != "https"
+                or parsed_upload_uri.hostname
+                not in {"www.googleapis.com", "youtube.googleapis.com"}
+                or parsed_upload_uri.username is not None
+                or parsed_upload_uri.password is not None
+                or parsed_upload_uri.port is not None
+            ):
+                raise PermanentPublishError(
+                    "YouTube returned an invalid resumable upload URL."
+                )
+
+            try:
+                put_resp = await self._upload_resumable(
+                    client,
+                    upload_uri,
+                    access_token,
+                    file_bytes,
+                    media.mime_type,
+                )
+            except (httpx.ReadTimeout, httpx.WriteTimeout) as exc:
+                raise PublishOutcomeUnknown(
+                    "YouTube upload timed out; the remote upload outcome is unknown."
+                ) from exc
+            data = put_resp.json()
+
+        video_id = str(data.get("id", ""))
+        if not video_id:
+            raise PublishOutcomeUnknown(
+                "YouTube may have created the video but returned no video ID."
             )
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+        return PublishResult(
+            platform_post_id=video_id,
+            published_url=f"https://www.youtube.com/watch?v={video_id}",
+            raw_response=data,
+        )

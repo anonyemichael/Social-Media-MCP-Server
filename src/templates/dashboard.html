@@ -16,6 +16,15 @@
 {% if dry_run %}
 <div class="card muted">Simulation mode enabled — publishing is simulated and no live posts will be sent.</div>
 {% endif %}
+{% if execution_mode == 'cloudflare_queues' %}
+<div class="card muted">
+  Execution mode: <strong>Cloudflare Queues</strong> ·
+  Outbox pending: <strong>{{ outbox_counts.get('pending', 0) }}</strong> ·
+  enqueued: <strong>{{ outbox_counts.get('enqueued', 0) }}</strong> ·
+  processing: <strong>{{ outbox_counts.get('processing', 0) }}</strong> ·
+  dead-letter: <strong>{{ outbox_counts.get('dead_letter', 0) }}</strong>
+</div>
+{% endif %}
 
 <section class="card">
   <h3 style="margin-top:0;">Connected Social Accounts</h3>

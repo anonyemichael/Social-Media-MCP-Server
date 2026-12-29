@@ -1,0 +1,31 @@
+[project]
+name = "social-media-mcp-cloudflare"
+version = "0.1.0"
+description = "Cloudflare Python Worker deployment target for Social Media MCP Server"
+requires-python = ">=3.13"
+dependencies = [
+  "social-media-mcp-server",
+  "fastapi>=0.115.0",
+  "mcp[cli]>=2.0.0",
+  "httpx>=0.27.0",
+  "sqlalchemy>=2.0.36",
+  "psycopg[binary]>=3.2.0",
+  "pydantic>=2.9.0",
+  "pydantic-settings>=2.6.0",
+  "cryptography>=43.0.0",
+  "pyjwt[crypto]>=2.9.0",
+  "jinja2>=3.1.4",
+  "python-multipart>=0.0.12",
+]
+
+[dependency-groups]
+dev = [
+  "workers-py",
+  "workers-runtime-sdk",
+  "pytest>=8.3.0",
+  "pytest-asyncio>=0.24.0",
+  "respx>=0.21.1",
+]
+
+[tool.uv.sources]
+social-media-mcp-server = { path = ".." }

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import mimetypes
 import os
@@ -17,10 +18,7 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import urljoin, urlparse
 
-import boto3
 import httpx
-from botocore.config import Config as BotoConfig
-from PIL import Image, UnidentifiedImageError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -60,10 +58,42 @@ class StorageBackend(Protocol):
     def delete_object(self, key: str) -> None: ...
 
 
+async def read_storage_bytes(
+    storage: StorageBackend, key: str, *, max_bytes: int | None = None
+) -> bytes:
+    """Read object bytes from native R2, S3, or test storage without requiring temp files."""
+    get_bytes = getattr(storage, "get_bytes", None)
+    if callable(get_bytes):
+        data = get_bytes(key, max_bytes=max_bytes)
+        if inspect.isawaitable(data):
+            data = await data
+        return bytes(data)
+
+    read_bytes = getattr(storage, "read_bytes", None)
+    if callable(read_bytes):
+        data = read_bytes(key, max_bytes=max_bytes)
+        if inspect.isawaitable(data):
+            data = await data
+        return bytes(data)
+
+    temp_path = storage.download_to_temp(key)
+    try:
+        if max_bytes is not None and temp_path.stat().st_size > max_bytes:
+            raise MediaDownloadError(
+                f"Stored media exceeds maximum allowed size ({max_bytes} bytes)."
+            )
+        return temp_path.read_bytes()
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
 class S3R2Storage:
     """S3-compatible object storage wrapper supporting Cloudflare R2 and AWS S3."""
 
     def __init__(self, settings: Settings) -> None:
+        import boto3
+        from botocore.config import Config as BotoConfig
+
         self.bucket = settings.s3_bucket_name
         self.public_base_url = settings.s3_public_base_url.rstrip("/")
         self.default_ttl = settings.s3_presigned_url_ttl_seconds
@@ -109,6 +139,27 @@ class S3R2Storage:
             ContentType=content_type,
         )
         return self.get_public_or_signed_url(key)
+
+    def read_bytes(self, key: str, max_bytes: int | None = None) -> bytes:
+        resp = self._client.get_object(Bucket=self.bucket, Key=key)
+        content_length = resp.get("ContentLength")
+        if max_bytes is not None and content_length is not None and int(content_length) > max_bytes:
+            raise MediaDownloadError(
+                f"Stored media exceeds maximum allowed size ({max_bytes} bytes)."
+            )
+        body = resp["Body"]
+        try:
+            chunks = bytearray()
+            for chunk in iter(lambda: body.read(65_536), b""):
+                if max_bytes is not None and len(chunks) + len(chunk) > max_bytes:
+                    raise MediaDownloadError(
+                        f"Stored media exceeds maximum allowed size ({max_bytes} bytes)."
+                    )
+                chunks.extend(chunk)
+            return bytes(chunks)
+        finally:
+            if hasattr(body, "close"):
+                body.close()
 
     def download_to_temp(self, key: str) -> Path:
         suffix = Path(key).suffix or ".bin"
@@ -274,6 +325,8 @@ async def download_media_safely(
 
 
 def _inspect_image(file_path: Path, declared_mime: str) -> MediaMetadata:
+    from PIL import Image, UnidentifiedImageError
+
     try:
         with Image.open(file_path) as img:
             img.verify()
@@ -397,6 +450,7 @@ async def stage_media_from_url(
     max_bytes: int,
     resolve_dns: bool = True,
     transport: httpx.AsyncBaseTransport | None = None,
+    owner_sub: str | None = None,
 ) -> StagedMedia:
     """Download, inspect, upload to R2/S3, and persist a StagedMedia row."""
     temp_path: Path | None = None
@@ -414,11 +468,21 @@ async def stage_media_from_url(
             for block in iter(lambda: handle.read(1024 * 1024), b""):
                 digest.update(block)
         fingerprint = digest.hexdigest()
-        existing = session.execute(
-            select(StagedMedia).where(StagedMedia.sha256 == fingerprint)
-        ).scalar_one_or_none()
+        dedupe_stmt = select(StagedMedia).where(StagedMedia.sha256 == fingerprint)
+        if owner_sub is not None:
+            dedupe_stmt = dedupe_stmt.where(StagedMedia.owner_sub == owner_sub)
+        existing = session.execute(dedupe_stmt).scalar_one_or_none()
         if existing is not None:
             return existing
+        stored_fingerprint = fingerprint
+        if owner_sub is not None:
+            conflict = session.execute(
+                select(StagedMedia.id).where(StagedMedia.sha256 == fingerprint)
+            ).scalar_one_or_none()
+            if conflict is not None:
+                stored_fingerprint = hashlib.sha256(
+                    f"{owner_sub}:{fingerprint}".encode()
+                ).hexdigest()
 
         media_id = uuid.uuid4()
         extension_by_mime = {
@@ -442,8 +506,10 @@ async def stage_media_from_url(
                 duration_seconds=metadata.duration_seconds,
                 width=metadata.width,
                 height=metadata.height,
-                sha256=fingerprint,
+                sha256=stored_fingerprint,
             )
+            if owner_sub is not None:
+                record.owner_sub = owner_sub
             session.add(record)
             session.flush()
             return record
