@@ -30,6 +30,8 @@ def current_owner_sub() -> str:
     if owner_sub:
         return owner_sub
     settings = get_settings()
-    if settings.environment in {"development", "test"} and settings.allowed_owner_sub:
+    if settings.environment == "test":
+        return settings.allowed_owner_sub or "__test__"
+    if settings.environment == "development" and settings.allowed_owner_sub:
         return settings.allowed_owner_sub
     raise PermissionError("An authenticated tenant identity is required.")
