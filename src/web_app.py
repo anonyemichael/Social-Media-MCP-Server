@@ -97,7 +97,12 @@ def _get_admin_session(request: Request) -> dict[str, Any] | None:
 
 def require_admin(request: Request) -> dict[str, Any]:
     session_data = _get_admin_session(request)
-    if not session_data or session_data.get("role") != "admin":
+    if (
+        not session_data
+        or session_data.get("role") != "admin"
+        or not isinstance(session_data.get("csrf"), str)
+        or len(session_data["csrf"]) < 32
+    ):
         raise HTTPException(
             status_code=303,
             detail="Login required",
@@ -160,6 +165,21 @@ def create_app() -> FastAPI:
         version="0.1.0",
         lifespan=app_lifespan,
     )
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next: Any) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+        response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        if request.url.scheme == "https" or settings.environment == "production":
+            response.headers.setdefault(
+                "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+            )
+        if request.url.path in {"/login", "/dashboard"} or request.url.path.startswith("/dashboard/"):
+            response.headers.setdefault("Cache-Control", "no-store")
+        return response
 
     @app.middleware("http")
     async def mcp_oauth_middleware(request: Request, call_next: Any) -> Response:
@@ -540,9 +560,8 @@ def create_app() -> FastAPI:
 
         adapter = get_adapter(plat, current_settings)
         verifier, challenge = generate_pkce_pair()
-        nonce = secrets.token_urlsafe(16)
         state = sign_payload(
-            {"platform": plat.value, "verifier": verifier, "nonce": nonce},
+            {"platform": plat.value, "verifier": verifier},
             secret=current_settings.session_secret,
             ttl_seconds=600,
         )
@@ -558,6 +577,7 @@ def create_app() -> FastAPI:
             samesite="lax",
             secure=current_settings.cookie_secure,
             max_age=600,
+            path="/connect",
         )
         return resp
 
@@ -573,19 +593,29 @@ def create_app() -> FastAPI:
         del admin
         current_settings = get_settings()
         if error:
-            return RedirectResponse(url=f"/dashboard?error={error}", status_code=303)
+            resp = RedirectResponse(url="/dashboard?error=platform_oauth_denied", status_code=303)
+            resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
+            return resp
         try:
             plat = Platform(platform.lower())
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=f"Unknown platform: {platform}") from exc
 
         state_cookie = request.cookies.get(OAUTH_STATE_COOKIE_NAME, "")
+        if not code:
+            resp = RedirectResponse(url="/dashboard?error=missing_oauth_code", status_code=303)
+            resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
+            return resp
         if not state or not state_cookie or not secrets.compare_digest(state, state_cookie):
-            return RedirectResponse(url="/dashboard?error=invalid_oauth_state", status_code=303)
+            resp = RedirectResponse(url="/dashboard?error=invalid_oauth_state", status_code=303)
+            resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
+            return resp
 
         state_data = verify_signed_payload(state, current_settings.session_secret)
         if not state_data or state_data.get("platform") != plat.value:
-            return RedirectResponse(url="/dashboard?error=expired_oauth_state", status_code=303)
+            resp = RedirectResponse(url="/dashboard?error=expired_oauth_state", status_code=303)
+            resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
+            return resp
 
         adapter = get_adapter(plat, current_settings)
         redirect_uri = current_settings.oauth_callback_url(plat.value)
@@ -597,9 +627,9 @@ def create_app() -> FastAPI:
             )
         except AdapterError as exc:
             logger.warning("OAuth callback failed for %s: %s", plat.value, exc)
-            return RedirectResponse(
-                url=f"/dashboard?error={plat.value}_oauth_failed", status_code=303
-            )
+            resp = RedirectResponse(url=f"/dashboard?error={plat.value}_oauth_failed", status_code=303)
+            resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
+            return resp
 
         cipher = TokenCipher(current_settings.fernet_key)
         with get_session() as session:
@@ -639,7 +669,7 @@ def create_app() -> FastAPI:
             )
 
         resp = RedirectResponse(url=f"/dashboard?connected={plat.value}", status_code=303)
-        resp.delete_cookie(OAUTH_STATE_COOKIE_NAME)
+        resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
         return resp
 
     # Mount MCP Streamable HTTP app
