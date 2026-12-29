@@ -9,6 +9,7 @@ from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 from src.config import get_settings
 from src.db import (
@@ -274,7 +275,31 @@ def queue_post_for_review(
             request_fingerprint=request_fingerprint,
         )
         session.add(post)
-        session.flush()
+        try:
+            session.flush()
+        except IntegrityError:
+            # A concurrent identical request may win the unique fingerprint insert.
+            session.rollback()
+            existing = session.execute(
+                select(PostQueue).where(
+                    PostQueue.request_fingerprint == request_fingerprint
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                raise
+            return {
+                "ok": True,
+                "duplicate": True,
+                "queue_id": str(existing.id),
+                "platform": existing.platform,
+                "handle": account.handle,
+                "status": existing.status.value,
+                "scheduled_for_utc": ensure_utc(existing.scheduled_for_utc).isoformat(),
+                "review_url": (
+                    f"{settings.public_base_url}/dashboard?status=pending_review#post-{existing.id}"
+                ),
+                "warnings": validation.warnings,
+            }
         log_audit(
             session,
             AuditActor.MCP_AI,
