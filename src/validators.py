@@ -47,9 +47,10 @@ PLATFORM_LIMITS: dict[Platform, dict[str, Any]] = {
     Platform.TIKTOK: {
         "caption_max": 2200,
         "title_required": False,
-        "title_max": None,
+        "title_max": 90,
         "media_required": True,
-        "allowed_media_types": {MediaType.VIDEO},
+        "allowed_media_types": {MediaType.IMAGE, MediaType.VIDEO},
+        "max_image_bytes": 20 * MB,
         "max_video_bytes": 4096 * MB,
         "min_video_seconds": 3.0,
         "max_video_seconds": 600.0,
@@ -140,6 +141,11 @@ def validate_post_content(
                     f"{plat.value} image exceeds max size "
                     f"({media.file_size_bytes / MB:.1f}/{max_img / MB:.0f} MB)."
                 )
+            if plat == Platform.TIKTOK:
+                if media.mime_type not in {"image/jpeg", "image/webp"}:
+                    errors.append("TikTok photo posts support JPEG or WebP images only.")
+                if (media.width and media.width > 1080) or (media.height and media.height > 1080):
+                    errors.append("TikTok photo dimensions must not exceed 1080 pixels.")
             if plat == Platform.INSTAGRAM and media.width and media.height:
                 ratio = media.width / media.height
                 if ratio < rules["min_image_ratio"] or ratio > rules["max_image_ratio"]:
