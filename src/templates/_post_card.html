@@ -3,7 +3,7 @@
     <div class="row">
       <span class="badge badge-info">{{ post.platform }}</span>
       <strong>{{ post.handle }}</strong>
-      <span class="badge {% if post.status == 'published' %}badge-ok{% elif post.status in ['failed', 'rejected'] %}badge-err{% elif post.status in ['approved', 'publishing'] %}badge-warn{% else %}badge-info{% endif %}">
+      <span class="badge {% if post.status == 'published' %}badge-ok{% elif post.status in ['failed', 'rejected'] %}badge-err{% elif post.status in ['approved', 'publishing'] %}badge-warn{% elif post.status == 'simulated' %}badge-info{% else %}badge-info{% endif %}">
         {{ post.status }}
       </span>
     </div>

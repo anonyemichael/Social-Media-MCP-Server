@@ -1,46 +1,191 @@
-# Social-Media-MCP-Server
+# Social Media MCP Server
 
-Self-hosted **Multi-Platform Social Media MCP Server & Auto-Schedule Review Queue** supporting **YouTube, TikTok, Instagram, X (Twitter), and LinkedIn** from **Claude.ai, ChatGPT, and Gemini**.
+A self-hosted social publishing server that lets AI assistants prepare, validate, schedule, and manage posts for **YouTube, TikTok, Instagram, X, and LinkedIn**.
 
-See [PLAN.md](PLAN.md) for the full architecture and API specifications.
+It combines an MCP server, a FastAPI application, a review dashboard, PostgreSQL, S3-compatible media storage, and a separate publishing worker.
 
-## Quick Start (Local Development & Tests)
+> **Publishing safety:** Posts enter the review queue first. Keep `DRY_RUN=true` during setup and testing. A dry run is a simulation, not proof of a successful platform publication. Simulated posts are marked `simulated` and are not counted as published.
 
-```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e ".[dev]"
-.\.venv\Scripts\python.exe -m pytest -v
-.\.venv\Scripts\python.exe -m ruff check src tests
+## What it does
+
+- Connects social accounts through each platform's OAuth flow.
+- Stages image and video media in Cloudflare R2 or another S3-compatible object store.
+- Validates drafts against platform-specific text and media requirements.
+- Places drafts in a human review queue before publishing.
+- Schedules approved posts for the publishing worker.
+- Tracks publishing status, retries, token health, and audit events.
+- Exposes tools to compatible AI clients through MCP Streamable HTTP.
+
+## Supported platforms
+
+| Platform | Adapter | Implementation |
+| --- | --- | --- |
+| YouTube | `src/adapters/youtube.py` | Included |
+| TikTok | `src/adapters/tiktok.py` | Included |
+| Instagram | `src/adapters/instagram.py` | Included |
+| X | `src/adapters/x_twitter.py` | Included |
+| LinkedIn | `src/adapters/linkedin.py` | Included |
+
+Platform API access, app review, scopes, account type, and subscription requirements are controlled by each platform. An adapter in this repository does not guarantee that every account is approved for publishing.
+
+## How the system works
+
+```text
+AI client
+   |
+   | MCP over HTTPS + OAuth 2.1
+   v
+FastAPI / MCP server ---- Admin dashboard
+   |
+   +---- PostgreSQL (accounts, queue, audit log)
+   |
+   +---- R2 / S3 (media files)
+                 ^
+                 |
+          Publishing worker
+                 |
+       YouTube / TikTok / Instagram
+              X / LinkedIn
 ```
 
-## Production Deployment (Docker + Caddy)
+1. Connect a social account from the admin dashboard.
+2. Stage media and create a draft with an AI client.
+3. Validate the draft and send it to the review queue.
+4. Review and approve or reject the post.
+5. The worker publishes approved posts when their scheduled time arrives.
 
-See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for the complete VPS, OAuth 2.1, R2/S3, platform callback, and AI chat client setup guide.
+See [Architecture](docs/ARCHITECTURE.md) for component responsibilities and runtime boundaries.
 
-1. Copy `.env.example` to `.env` and populate all secrets:
-   - Generate secrets automatically:
-     `python scripts/generate_secrets.py`
-   - Validate configuration:
-     `python scripts/preflight_check.py`
-   - Configure PostgreSQL, Cloudflare R2 / AWS S3, OAuth 2.1 IdP (`OAUTH_ISSUER_URL`, `OAUTH_JWKS_URL`, `OAUTH_AUDIENCE`, `ALLOWED_OWNER_SUB`), and platform OAuth apps.
-   - Keep `DRY_RUN=true` until sandbox verification passes.
-2. Start all services (`postgres`, `migrate`, `mcp_web`, `queue_worker`, `caddy`):
-   ```bash
-   docker compose up -d --build
-   ```
-3. Verify health and metadata:
-   - `https://yourdomain.com/health`
-   - `https://yourdomain.com/.well-known/oauth-protected-resource`
-4. Sign in at `https://yourdomain.com/dashboard` and connect each platform via `/connect/{platform}`.
-5. Connect your AI chat client to `https://yourdomain.com/mcp` via OAuth 2.1.
-6. After validating dry-run and private/self-only posts (`YOUTUBE_PRIVACY_STATUS=private`, `TIKTOK_PRIVACY_LEVEL=SELF_ONLY`), flip `DRY_RUN=false`.
+## Repository structure
 
-## MCP Tools
+```text
+.
+├── .github/workflows/   # CI and repository automation
+├── alembic/             # Database migrations
+├── docs/                # Architecture and deployment guides
+├── scripts/             # Setup and preflight utilities
+├── src/
+│   ├── adapters/         # Platform-specific publishing adapters
+│   ├── templates/        # Dashboard and login templates
+│   ├── config.py         # Environment configuration
+│   ├── db.py             # Database models and sessions
+│   ├── mcp_server.py     # MCP tools
+│   ├── security.py       # OAuth, JWT, and token security
+│   ├── storage.py        # Media and object storage
+│   ├── validators.py     # Draft validation
+│   ├── web_app.py        # FastAPI application and dashboard
+│   └── worker.py         # Background publishing worker
+├── tests/                # Automated tests
+├── .env.example          # Configuration template (no real secrets)
+├── docker-compose.yml    # Local/container service orchestration
+├── Dockerfile            # Application image
+└── pyproject.toml        # Dependencies and tool configuration
+```
 
-1. `list_connected_handles()` — active accounts and token health
-2. `stage_media_from_url(source_url, media_type)` — SSRF-safe download, Pillow/`ffprobe` inspection, R2/S3 upload
-3. `validate_post_draft(account_id, caption, media_id, title)` — per-platform dry-run validator
-4. `queue_post_for_review(account_id, caption, scheduled_for_iso, media_id, title)` — queues as `pending_review`
-5. `list_review_queue(status, limit)` — lists queued posts ordered by `scheduled_for_utc ASC`
-6. `edit_queued_post(queue_id, caption, title, scheduled_for_iso)` — updates and re-validates drafts
-7. `approve_or_reject_post(queue_id, decision)` — flips status to `approved` or `rejected` (gated by `ALLOW_MCP_APPROVAL`)
+## Requirements
+
+- Python 3.12+
+- Docker Engine and Docker Compose v2 for the container setup
+- PostgreSQL 16 for production
+- Cloudflare R2 or another S3-compatible bucket for media
+- OAuth applications and credentials for the social platforms you intend to connect
+- An OAuth 2.1 / OpenID Connect provider for authenticating remote MCP clients
+
+## Local development
+
+### 1. Create a virtual environment
+
+**Windows PowerShell**
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -e ".[dev]"
+```
+
+**macOS / Linux**
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -e ".[dev]"
+```
+
+### 2. Configure environment
+
+Copy `.env.example` to `.env`, then set the values needed for your environment. Local tests can use SQLite. Production should use PostgreSQL and properly configured object storage and OAuth credentials.
+
+Generate application secrets with:
+
+```bash
+python scripts/generate_secrets.py
+```
+
+Validate the environment:
+
+```bash
+python scripts/preflight_check.py
+```
+
+For strict production validation:
+
+```bash
+python scripts/preflight_check.py --production
+```
+
+Never commit `.env`, access tokens, private keys, or real platform credentials.
+
+### 3. Run tests and lint
+
+```bash
+pytest -v
+ruff check src tests
+```
+
+The CI workflow runs linting, the test suite, and an Alembic PostgreSQL offline migration check.
+
+## Run with Docker Compose
+
+1. Copy `.env.example` to `.env` and configure required values.
+2. Keep `DRY_RUN=true`.
+3. Start the stack:
+
+```bash
+docker compose up -d --build
+```
+
+4. Inspect service logs:
+
+```bash
+docker compose logs -f mcp_web queue_worker
+```
+
+5. Check the API health endpoint at `https://your-domain/health`.
+
+The Compose stack includes PostgreSQL, a one-shot migration service, the API/MCP application, the publishing worker, and Caddy for HTTPS. See the [Deployment Guide](docs/DEPLOYMENT.md) for detailed setup and OAuth callback instructions.
+
+## MCP tools
+
+The MCP server exposes tools for listing connected accounts and token health, staging media, validating drafts, adding posts to the review queue, listing and editing queued posts, and approving or rejecting posts.
+
+Tool names and argument schemas are defined in `src/mcp_server.py`. Use the tool descriptions exposed by your MCP client as the authoritative interface.
+
+## Configuration and safety
+
+- `DRY_RUN=true`: simulate publishing while testing.
+- `AUTH_DISABLED=false`: keep authentication enabled for remote use.
+- `COOKIE_SECURE=true`: use secure dashboard cookies behind HTTPS.
+- `YOUTUBE_PRIVACY_STATUS=private`: conservative YouTube default.
+- `TIKTOK_PRIVACY_LEVEL=SELF_ONLY`: conservative TikTok default.
+- `ALLOW_MCP_APPROVAL`: controls whether MCP clients may approve queued posts directly.
+
+Review `.env.example` for the complete list of supported settings. Do not switch to live publishing until OAuth, media storage, review controls, and a controlled test post have all been verified.
+
+## Documentation
+
+- [Architecture](docs/ARCHITECTURE.md)
+- [Deployment Guide](docs/DEPLOYMENT.md)
+
+## License
+
+No license file is currently included. Unless a license is added, the repository should be treated as having no granted open-source reuse license.
