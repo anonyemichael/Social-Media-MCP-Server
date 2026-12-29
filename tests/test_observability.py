@@ -4,10 +4,10 @@ from __future__ import annotations
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from src import worker
 from src.db import WorkerHeartbeat, get_session
 from src.observability import new_request_id, redact_secrets
 from src.web_app import create_app
-from src import worker
 
 
 def test_redaction_removes_common_secret_forms() -> None:
