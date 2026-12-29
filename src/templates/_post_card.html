@@ -59,6 +59,14 @@
       <label class="muted"><input type="checkbox" name="confirm_not_published" value="true" required> I checked the platform and confirmed this post was not published.</label>
       <button class="btn btn-primary" type="submit">Retry after verification</button>
     </form>
+    <form hx-post="/dashboard/posts/{{ post.id }}/reconcile-published" hx-target="#post-{{ post.id }}" hx-swap="outerHTML">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <label class="muted">Platform post ID</label>
+      <input type="text" name="platform_post_id" required>
+      <label class="muted">Published URL (optional)</label>
+      <input type="url" name="published_url" placeholder="https://...">
+      <button class="btn btn-ok" type="submit">Mark as published</button>
+    </form>
     {% endif %}
 
     <button class="btn btn-ghost"
