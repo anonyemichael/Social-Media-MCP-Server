@@ -81,7 +81,7 @@ def recover_stale_publishing(settings: Settings) -> int:
     return recovered
 
 
-def claim_due_posts(batch_size: int = 10) -> list[uuid.UUID]:
+def claim_due_posts(batch_size: int = 1) -> list[uuid.UUID]:
     """Atomically claim due approved posts by transitioning to 'publishing' and committing.
 
     Uses FOR UPDATE SKIP LOCKED on PostgreSQL so multiple worker replicas never double-publish.
@@ -258,7 +258,10 @@ async def process_claimed_post(
         # Phase C: short DB transaction to record publication outcome.
         with get_session() as session:
             db_post = session.get(PostQueue, post_id)
-            if db_post:
+            if db_post and db_post.status in {
+                QueueStatus.PUBLISHING,
+                QueueStatus.RECONCILIATION_REQUIRED,
+            }:
                 if settings.dry_run:
                     db_post.status = QueueStatus.SIMULATED
                     db_post.platform_post_id = result.platform_post_id
@@ -291,6 +294,8 @@ async def process_claimed_post(
             post = session.get(PostQueue, post_id)
             if not post:
                 return QueueStatus.FAILED
+            if post.status != QueueStatus.PUBLISHING:
+                return post.status
             post.retry_count += 1
             if post.retry_count <= settings.max_retries:
                 retry_after = getattr(exc, "retry_after_seconds", None)
@@ -327,7 +332,7 @@ async def process_claimed_post(
     except (PermanentPublishError, TokenRefreshError) as exc:
         with get_session() as session:
             post = session.get(PostQueue, post_id)
-            if post:
+            if post and post.status == QueueStatus.PUBLISHING:
                 post.status = QueueStatus.FAILED
                 post.error_message = str(exc)
                 log_audit(
@@ -345,7 +350,7 @@ async def process_claimed_post(
         )
         with get_session() as session:
             post = session.get(PostQueue, post_id)
-            if post:
+            if post and post.status == QueueStatus.PUBLISHING:
                 post.status = QueueStatus.FAILED
                 post.error_message = f"Unexpected worker error ({type(exc).__name__})."
                 log_audit(
@@ -408,6 +413,7 @@ async def run_worker_loop() -> None:
             processed = await run_tick(settings=settings, storage=storage, cipher=cipher)
             if processed:
                 logger.info("Processed %d queued post(s).", processed)
+                continue
         except Exception:
             logger.exception("Error during worker poll tick.")
 
