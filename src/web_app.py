@@ -46,6 +46,7 @@ from src.security import (
     verify_signed_payload,
 )
 from src.validators import validate_post_content
+from src.tenant import reset_authenticated_owner_sub, set_authenticated_owner_sub
 
 TEMPLATES_DIR = Path(__file__).parent / "templates"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
@@ -223,7 +224,17 @@ def create_app() -> FastAPI:
             # Avoid Starlette Mount 307 redirect when clients POST to /mcp without trailing slash
             if request.url.path == "/mcp":
                 request.scope["path"] = "/mcp/"
-        return await call_next(request)
+        owner_token = None
+        claims = getattr(request.state, "oauth_claims", None)
+        if isinstance(claims, dict):
+            subject = claims.get("sub")
+            if isinstance(subject, str) and subject:
+                owner_token = set_authenticated_owner_sub(subject)
+        try:
+            return await call_next(request)
+        finally:
+            if owner_token is not None:
+                reset_authenticated_owner_sub(owner_token)
 
     # --- Public Health & OAuth 2.1 Protected Resource Metadata (RFC 9728) ---
 
@@ -671,6 +682,11 @@ def create_app() -> FastAPI:
     ) -> RedirectResponse:
         del admin
         current_settings = get_settings()
+        if not current_settings.allowed_owner_sub:
+            raise HTTPException(
+                status_code=503,
+                detail="Dashboard account connections require ALLOWED_OWNER_SUB to be configured.",
+            )
         try:
             plat = Platform(platform.lower())
         except ValueError as exc:
@@ -763,6 +779,7 @@ def create_app() -> FastAPI:
         with get_session() as session:
             existing = session.execute(
                 select(SocialAccount).where(
+                    SocialAccount.owner_sub == current_settings.allowed_owner_sub,
                     SocialAccount.platform == plat,
                     SocialAccount.platform_user_id == auth_result.platform_user_id,
                 )
@@ -778,6 +795,7 @@ def create_app() -> FastAPI:
                     existing.extra_metadata = auth_result.extra_metadata
             else:
                 account = SocialAccount(
+                    owner_sub=current_settings.allowed_owner_sub,
                     platform=plat,
                     platform_user_id=auth_result.platform_user_id,
                     handle=auth_result.handle,
