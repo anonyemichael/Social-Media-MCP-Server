@@ -507,6 +507,7 @@ def create_app() -> FastAPI:
         request: Request,
         queue_id: str,
         csrf_token: str = Form(...),
+        tiktok_consent: str | None = Form(default=None),
         admin: dict[str, Any] = Depends(require_admin),
     ) -> Response:
         _verify_csrf(admin, csrf_token)
