@@ -18,7 +18,7 @@ depends_on = None
 
 
 def upgrade() -> None:
-    legacy_owner = os.getenv("ALLOWED_OWNER_SUB", "__unassigned__").strip()
+    legacy_owner = (os.getenv("ALLOWED_OWNER_SUB") or "__unassigned__").strip()
     if not legacy_owner or not re.fullmatch(r"[A-Za-z0-9|._:@+-]{1,255}", legacy_owner):
         raise RuntimeError(
             "ALLOWED_OWNER_SUB must be configured with a safe OAuth subject before "
