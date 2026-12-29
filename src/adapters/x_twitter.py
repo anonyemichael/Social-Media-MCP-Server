@@ -10,6 +10,7 @@ from src.adapters.base import (
     AccountAuthResult,
     BaseSocialAdapter,
     PermanentPublishError,
+    PublishOutcomeUnknown,
     PublishResult,
     RefreshedTokens,
     poll_until_ready,
@@ -218,7 +219,7 @@ class XTwitterAdapter(BaseSocialAdapter):
 
         tweet_id = str(data.get("data", {}).get("id", ""))
         if not tweet_id:
-            raise PermanentPublishError(f"X tweet response missing id: {data}")
+            raise PublishOutcomeUnknown("X may have created the post but returned no tweet ID.")
         handle_clean = account.handle.lstrip("@")
         return PublishResult(
             platform_post_id=tweet_id,
