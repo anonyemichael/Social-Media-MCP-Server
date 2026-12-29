@@ -74,6 +74,7 @@ class QueueStatus(StrEnum):
     REJECTED = "rejected"
     PUBLISHING = "publishing"
     PUBLISHED = "published"
+    SIMULATED = "simulated"
     FAILED = "failed"
 
 
