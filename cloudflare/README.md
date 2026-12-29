@@ -18,6 +18,20 @@ Hyperdrive is a connection/pooling layer, not a database. It requires an existin
 database. Creating PlanetScale from the Cloudflare dashboard bills PlanetScale separately;
 do not create it under a $0 requirement without reviewing its current pricing.
 
+## Start here
+
+Read [CONTINUATION.md](CONTINUATION.md) before continuing. It is the detailed hand-off, ordered implementation plan, release gates, and Cloudflare setup checklist.
+
+Run the local configuration tests from this directory:
+
+```bash
+uv sync
+uv run pytest -q test_runtime_config.py
+uv run python -m compileall -q worker.py runtime_config.py ../src
+```
+
+The GitHub workflow currently validates dependencies, configuration tests and syntax only. It intentionally does not deploy.
+
 ## Current branch status
 
 The Worker entrypoint and Hyperdrive binding are a deployment foundation, not a completed
@@ -77,7 +91,7 @@ token-encryption keys.
 
 ## Deployment requirements
 
-The manual deployment workflow requires GitHub Actions secrets:
+The future deployment workflow will require GitHub Actions secrets:
 
 - `CLOUDFLARE_API_TOKEN`
 - `CLOUDFLARE_ACCOUNT_ID`
