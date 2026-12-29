@@ -98,7 +98,8 @@ def raise_for_platform_response(
                     ):
                         if code in {"invalid_token", "token_expired", "access_token_expired"}:
                             raise TokenRefreshError(
-                                f"{context} rejected the access token; reconnect the social account."
+                                f"{context} rejected the access token; "
+                                "reconnect the social account."
                             )
                         if error.get("is_transient") or any(
                             token in code
