@@ -209,6 +209,22 @@ class PublishAttempt(Base):
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
+class WorkerHeartbeat(Base):
+    """Last-seen and aggregate counters for one worker process."""
+
+    __tablename__ = "worker_heartbeats"
+
+    worker_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    started_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=utcnow, index=True
+    )
+    processed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+
 class AuditLog(Base):
     __tablename__ = "audit_logs"
 
