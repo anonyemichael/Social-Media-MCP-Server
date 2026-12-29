@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import mimetypes
+import os
 import shutil
 import subprocess
 import tempfile
@@ -100,7 +101,7 @@ class S3R2Storage:
         fd, raw_path = tempfile.mkstemp(prefix="social_mcp_", suffix=suffix)
         temp_path = Path(raw_path)
         try:
-            with open(fd, "wb") as handle:
+            with os.fdopen(fd, "wb") as handle:
                 self._client.download_fileobj(self.bucket, key, handle)
         except Exception:
             temp_path.unlink(missing_ok=True)
@@ -130,7 +131,7 @@ def _guess_extension(content_type: str, source_url: str, media_type: MediaType) 
     return ".mp4" if media_type == MediaType.VIDEO else ".jpg"
 
 
-async def download_media_safely(
+async def _download_media_safely_impl(
     source_url: str,
     media_type: MediaType,
     max_bytes: int,
@@ -194,6 +195,34 @@ async def download_media_safely(
                 return temp_path, content_type
 
     raise MediaDownloadError(f"Too many redirects while downloading {source_url}.")
+
+
+
+async def download_media_safely(
+    source_url: str,
+    media_type: MediaType,
+    max_bytes: int,
+    timeout_seconds: float = 60.0,
+    max_redirects: int = 5,
+    resolve_dns: bool = True,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> tuple[Path, str]:
+    """Apply a total wall-clock deadline to the bounded streaming downloader."""
+    try:
+        return await asyncio.wait_for(
+            _download_media_safely_impl(
+                source_url=source_url,
+                media_type=media_type,
+                max_bytes=max_bytes,
+                timeout_seconds=timeout_seconds,
+                max_redirects=max_redirects,
+                resolve_dns=resolve_dns,
+                transport=transport,
+            ),
+            timeout=timeout_seconds,
+        )
+    except TimeoutError as exc:
+        raise MediaDownloadError("Media download exceeded its total time limit.") from exc
 
 
 def _inspect_image(file_path: Path, declared_mime: str) -> MediaMetadata:
