@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import parse_qs, urlparse
 from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qs, urlparse
 
 from fastapi.testclient import TestClient
 
 from src.db import Platform, SocialAccount
 from src.mcp_server import queue_post_for_review
-from src.web_app import create_app
 from src.security import verify_signed_payload
+from src.web_app import create_app
 
 
 def _extract_csrf(html: str) -> str:
