@@ -560,19 +560,20 @@ def create_app() -> FastAPI:
 
         adapter = get_adapter(plat, current_settings)
         verifier, challenge = generate_pkce_pair()
-        state = sign_payload(
-            {"platform": plat.value, "verifier": verifier},
+        oauth_state = secrets.token_urlsafe(32)
+        state_cookie = sign_payload(
+            {"state": oauth_state, "platform": plat.value, "verifier": verifier},
             secret=current_settings.session_secret,
             ttl_seconds=600,
         )
         redirect_uri = current_settings.oauth_callback_url(plat.value)
         auth_url = adapter.build_auth_url(
-            state=state, code_challenge=challenge, redirect_uri=redirect_uri
+            state=oauth_state, code_challenge=challenge, redirect_uri=redirect_uri
         )
         resp = RedirectResponse(url=auth_url, status_code=302)
         resp.set_cookie(
             OAUTH_STATE_COOKIE_NAME,
-            state,
+            state_cookie,
             httponly=True,
             samesite="lax",
             secure=current_settings.cookie_secure,
@@ -606,13 +607,18 @@ def create_app() -> FastAPI:
             resp = RedirectResponse(url="/dashboard?error=missing_oauth_code", status_code=303)
             resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
             return resp
-        if not state or not state_cookie or not secrets.compare_digest(state, state_cookie):
+        if not state or not state_cookie:
             resp = RedirectResponse(url="/dashboard?error=invalid_oauth_state", status_code=303)
             resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
             return resp
 
-        state_data = verify_signed_payload(state, current_settings.session_secret)
-        if not state_data or state_data.get("platform") != plat.value:
+        state_data = verify_signed_payload(state_cookie, current_settings.session_secret)
+        expected_state = str(state_data.get("state", "")) if state_data else ""
+        if (
+            not state_data
+            or not secrets.compare_digest(state, expected_state)
+            or state_data.get("platform") != plat.value
+        ):
             resp = RedirectResponse(url="/dashboard?error=expired_oauth_state", status_code=303)
             resp.delete_cookie(OAUTH_STATE_COOKIE_NAME, path="/connect")
             return resp
