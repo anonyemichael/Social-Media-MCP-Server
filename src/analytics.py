@@ -259,7 +259,7 @@ async def collect_post_metrics(
                         "the account."
                     ),
                 )
-            if post_id.startswith("urn:li:share:")
+            if post_id.startswith("urn:li:share:"):
                 entity = f"(share:{post_id})"
             elif post_id.startswith("urn:li:ugcPost:"):
                 entity = f"(ugc:{post_id})"
