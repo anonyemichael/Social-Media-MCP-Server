@@ -19,6 +19,7 @@ import boto3
 import httpx
 from botocore.config import Config as BotoConfig
 from PIL import Image, UnidentifiedImageError
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from src.config import Settings
@@ -321,25 +322,47 @@ async def stage_media_from_url(
             transport=transport,
         )
         metadata = inspect_media(temp_path, media_type, declared_mime=content_type)
+        digest = hashlib.sha256()
+        with temp_path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        fingerprint = digest.hexdigest()
+        existing = session.execute(
+            select(StagedMedia).where(StagedMedia.sha256 == fingerprint)
+        ).scalar_one_or_none()
+        if existing is not None:
+            return existing
+
         media_id = uuid.uuid4()
-        ext = _guess_extension(metadata.mime_type, source_url, media_type)
+        extension_by_mime = {
+            "image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif",
+            "image/webp": ".webp", "video/mp4": ".mp4", "video/quicktime": ".mov",
+            "video/webm": ".webm", "video/mpeg": ".mpeg",
+        }
+        ext = extension_by_mime.get(metadata.mime_type)
+        if ext is None:
+            raise MediaInspectionError("Detected media type has no safe filename extension.")
         r2_key = f"staged/{media_type.value}/{media_id}{ext}"
         public_url = storage.upload_file(r2_key, temp_path, metadata.mime_type)
-
-        record = StagedMedia(
-            id=media_id,
-            r2_key=r2_key,
-            public_url=public_url,
-            media_type=metadata.media_type,
-            mime_type=metadata.mime_type,
-            file_size_bytes=metadata.file_size_bytes,
-            duration_seconds=metadata.duration_seconds,
-            width=metadata.width,
-            height=metadata.height,
-        )
-        session.add(record)
-        session.flush()
-        return record
+        try:
+            record = StagedMedia(
+                id=media_id,
+                r2_key=r2_key,
+                public_url=public_url,
+                media_type=metadata.media_type,
+                mime_type=metadata.mime_type,
+                file_size_bytes=metadata.file_size_bytes,
+                duration_seconds=metadata.duration_seconds,
+                width=metadata.width,
+                height=metadata.height,
+                sha256=fingerprint,
+            )
+            session.add(record)
+            session.flush()
+            return record
+        except Exception:
+            storage.delete_object(r2_key)
+            raise
     except SSRFBlockedError:
         raise
     finally:
