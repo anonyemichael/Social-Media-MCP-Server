@@ -241,7 +241,7 @@ class TikTokAdapter(BaseSocialAdapter):
                             "title": (post.title or post.caption)[:90],
                             "description": post.caption[:2200],
                             "privacy_level": self.settings.tiktok_privacy_level,
-                            "disable_comment": False,
+                            "disable_comment": bool(creator.get("comment_disabled", False)),
                         },
                         "source_info": {
                             "source": "PULL_FROM_URL",
@@ -281,9 +281,9 @@ class TikTokAdapter(BaseSocialAdapter):
                         "post_info": {
                             "title": post.caption[:2200],
                             "privacy_level": self.settings.tiktok_privacy_level,
-                            "disable_duet": False,
-                            "disable_comment": False,
-                            "disable_stitch": False,
+                            "disable_duet": bool(creator.get("duet_disabled", False)),
+                            "disable_comment": bool(creator.get("comment_disabled", False)),
+                            "disable_stitch": bool(creator.get("stitch_disabled", False)),
                         },
                         "source_info": source_info,
                     }
@@ -312,7 +312,8 @@ class TikTokAdapter(BaseSocialAdapter):
                         or parsed_upload_url.username is not None
                         or parsed_upload_url.password is not None
                         or parsed_upload_url.port is not None
-                        or not (parsed_upload_url.hostname or "").endswith(".tiktokapis.com")
+                        or (parsed_upload_url.hostname or "").lower()
+                        != "open-upload.tiktokapis.com"
                     ):
                         raise PermanentPublishError(
                             "TikTok returned an invalid video upload URL."
