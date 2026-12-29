@@ -298,6 +298,20 @@ def test_provider_json_errors_are_classified_without_leaking_messages() -> None:
         raise_for_platform_response(response, "TikTok creator info")
     assert "private provider detail" not in str(permanent.value)
 
+    meta_permission_error = httpx.Response(
+        200,
+        json={"error": {"code": 200, "message": "permission denied"}},
+    )
+    with pytest.raises(PermanentPublishError):
+        raise_for_platform_response(meta_permission_error, "Instagram account lookup")
+
+    expired_meta_token = httpx.Response(
+        200,
+        json={"error": {"code": 190, "message": "invalid access token"}},
+    )
+    with pytest.raises(TokenRefreshError):
+        raise_for_platform_response(expired_meta_token, "Instagram account lookup")
+
 
 @pytest.mark.asyncio
 async def test_tiktok_photo_direct_post_uses_verified_domain_and_creator_options(
