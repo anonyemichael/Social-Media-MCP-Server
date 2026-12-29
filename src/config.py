@@ -53,6 +53,7 @@ class Settings(BaseSettings):
     max_retries: int = Field(default=3, ge=0, le=10)
     publishing_stale_minutes: int = Field(default=45, ge=5, le=240)
     media_poll_timeout_seconds: int = Field(default=300, ge=10, le=1800)
+    media_orphan_retention_days: int = Field(default=30, ge=7, le=365)
 
     youtube_privacy_status: Literal["private", "unlisted", "public"] = "private"
     tiktok_privacy_level: Literal[
