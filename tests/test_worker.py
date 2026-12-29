@@ -9,7 +9,16 @@ import pytest
 import respx
 
 from src.config import Settings
-from src.db import Platform, PostQueue, PublishAttempt, QueueStatus, SocialAccount, ensure_utc, get_session, utcnow
+from src.db import (
+    Platform,
+    PostQueue,
+    PublishAttempt,
+    QueueStatus,
+    SocialAccount,
+    ensure_utc,
+    get_session,
+    utcnow,
+)
 from src.security import TokenCipher
 from src.worker import (
     _has_account_rate_capacity,
@@ -284,3 +293,56 @@ def test_claim_is_single_use_for_one_due_job(
     second = claim_due_posts()
     assert post.id in first
     assert post.id not in second
+
+
+
+@pytest.mark.asyncio
+async def test_active_persistent_attempt_suppresses_duplicate_worker_invocation(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    fake_storage: FakeStorage,
+    cipher: TokenCipher,
+) -> None:
+    from src.worker import process_claimed_post
+
+    post = _insert_post(seeded_accounts[Platform.X], status=QueueStatus.PUBLISHING)
+    with get_session() as session:
+        session.add(PublishAttempt(
+            queue_id=post.id,
+            attempt_number=1,
+            idempotency_key="e" * 64,
+            state="started",
+        ))
+
+    status = await process_claimed_post(
+        post.id, test_settings, fake_storage, cipher=cipher
+    )
+    assert status == QueueStatus.PUBLISHING
+    with get_session() as session:
+        attempts = session.query(PublishAttempt).filter_by(queue_id=post.id).all()
+        assert len(attempts) == 1
+        assert attempts[0].state == "started"
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_provider_server_error_is_not_automatically_retried(
+    test_settings: Settings,
+    seeded_accounts: dict[Platform, SocialAccount],
+    fake_storage: FakeStorage,
+    cipher: TokenCipher,
+) -> None:
+    live_settings = test_settings.model_copy(update={"dry_run": False, "max_retries": 2})
+    post = _insert_post(seeded_accounts[Platform.X], status=QueueStatus.APPROVED)
+    with respx.mock:
+        respx.post("https://api.x.com/2/tweets").mock(
+            return_value=httpx.Response(500, text="upstream error")
+        )
+        await run_tick(live_settings, fake_storage, cipher=cipher)
+
+    with get_session() as session:
+        saved = session.get(PostQueue, post.id)
+        attempt = session.query(PublishAttempt).filter_by(queue_id=post.id).one()
+        assert saved is not None
+        assert saved.status == QueueStatus.RECONCILIATION_REQUIRED
+        assert saved.retry_count == 0
+        assert attempt.state == "ambiguous"
