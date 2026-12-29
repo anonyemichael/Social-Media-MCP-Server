@@ -9,6 +9,7 @@ from src.adapters.base import (
     AccountAuthResult,
     BaseSocialAdapter,
     PermanentPublishError,
+    PublishOutcomeUnknown,
     PublishResult,
     RefreshedTokens,
     poll_until_ready,
@@ -172,7 +173,7 @@ class InstagramAdapter(BaseSocialAdapter):
             pub_data = pub_resp.json()
             media_id = str(pub_data.get("id", ""))
             if not media_id:
-                raise PermanentPublishError(f"Instagram publish missing id: {pub_data}")
+                raise PublishOutcomeUnknown("Instagram may have published the media but returned no post ID.")
 
             permalink: str | None = None
             perm_resp = await client.get(
