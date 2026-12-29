@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import timedelta
+import hashlib
+import hmac
 from urllib.parse import urlencode
 
 from src.adapters.base import (
@@ -22,6 +24,14 @@ from src.storage import StorageBackend
 class InstagramAdapter(BaseSocialAdapter):
     platform = Platform.INSTAGRAM
     scopes = ("instagram_basic", "instagram_content_publish", "pages_show_list")
+
+    def _auth_params(self, access_token: str) -> dict[str, str]:
+        proof = hmac.new(
+            self.settings.meta_app_secret.encode("utf-8"),
+            access_token.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        return {"access_token": access_token, "appsecret_proof": proof}
 
     @property
     def _graph_base(self) -> str:
@@ -70,7 +80,7 @@ class InstagramAdapter(BaseSocialAdapter):
                 f"{self._graph_base}/me/accounts",
                 params={
                     "fields": "id,name,instagram_business_account{id,username}",
-                    "access_token": access_token,
+                    **self._auth_params(access_token),
                 },
             )
             raise_for_platform_response(pages_resp, "Meta linked IG account lookup")
@@ -128,7 +138,7 @@ class InstagramAdapter(BaseSocialAdapter):
         media_url = storage.get_public_or_signed_url(media.r2_key)
         container_params: dict[str, str] = {
             "caption": post.caption[:2200],
-            "access_token": access_token,
+            **self._auth_params(access_token),
         }
         if media.media_type == MediaType.VIDEO:
             container_params["media_type"] = "REELS"
@@ -151,7 +161,7 @@ class InstagramAdapter(BaseSocialAdapter):
             async def check_container() -> tuple[str, dict[str, object]]:
                 st_resp = await client.get(
                     f"{self._graph_base}/{creation_id}",
-                    params={"fields": "status_code,status", "access_token": access_token},
+                    params={"fields": "status_code,status", **self._auth_params(access_token)},
                 )
                 raise_for_platform_response(st_resp, "Instagram container status")
                 payload = st_resp.json()
@@ -167,7 +177,7 @@ class InstagramAdapter(BaseSocialAdapter):
 
             pub_resp = await client.post(
                 f"{self._graph_base}/{ig_user_id}/media_publish",
-                data={"creation_id": creation_id, "access_token": access_token},
+                data={"creation_id": creation_id, **self._auth_params(access_token)},
             )
             raise_for_platform_response(
                 pub_resp, "Instagram media publish", ambiguous_on_server_error=True
@@ -182,7 +192,7 @@ class InstagramAdapter(BaseSocialAdapter):
             permalink: str | None = None
             perm_resp = await client.get(
                 f"{self._graph_base}/{media_id}",
-                params={"fields": "permalink", "access_token": access_token},
+                params={"fields": "permalink", **self._auth_params(access_token)},
             )
             if perm_resp.status_code < 400:
                 permalink = perm_resp.json().get("permalink")
