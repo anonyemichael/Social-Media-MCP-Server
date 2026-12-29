@@ -12,6 +12,7 @@ from src.adapters.base import (
     AccountAuthResult,
     BaseSocialAdapter,
     PermanentPublishError,
+    PublishOutcomeUnknown,
     PublishResult,
     RefreshedTokens,
     TokenRefreshError,
@@ -99,10 +100,7 @@ class YouTubeAdapter(BaseSocialAdapter):
                     "grant_type": "refresh_token",
                 },
             )
-            if resp.status_code >= 400:
-                raise TokenRefreshError(
-                    f"YouTube token refresh failed (HTTP {resp.status_code})."
-                )
+            raise_for_platform_response(resp, "YouTube token refresh")
             data = resp.json()
         expires_at = utcnow() + timedelta(seconds=int(data.get("expires_in", 3600)))
         return RefreshedTokens(
@@ -168,8 +166,8 @@ class YouTubeAdapter(BaseSocialAdapter):
                         content=file_bytes,
                     )
                 except httpx.TimeoutException as exc:
-                    raise PermanentPublishError(f"YouTube upload timed out: {exc}") from exc
-                raise_for_platform_response(put_resp, "YouTube video binary upload")
+                    raise PublishOutcomeUnknown("YouTube upload timed out; the remote upload outcome is unknown.") from exc
+                raise_for_platform_response(put_resp, "YouTube video binary upload", ambiguous_on_server_error=True)
                 data = put_resp.json()
 
             video_id = str(data.get("id", ""))
