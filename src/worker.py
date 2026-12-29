@@ -312,7 +312,7 @@ async def process_claimed_post(
                     AuditActor.WORKER,
                     "publish_failed",
                     queue_id=post.id,
-                    details={"reason": str(exc)[:300]},
+                    details={"error_type": type(exc).__name__},
                 )
         return QueueStatus.FAILED
 
