@@ -10,6 +10,12 @@ on:
       - "tests/test_cloudflare_integration.py"
       - ".github/workflows/cloudflare-worker.yml"
   workflow_dispatch:
+    inputs:
+      deploy_preview:
+        description: "Deploy isolated [env.preview] Worker after validation passes (DRY_RUN=true)"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   validate:
@@ -34,5 +40,68 @@ jobs:
       - name: Check Worker entrypoint syntax
         run: uv run python -m compileall -q worker.py runtime_config.py ../src
 
-# Deployment is intentionally not wired into this workflow yet.
-# Do not deploy until cloudflare/CONTINUATION.md release gates are completed.
+  deploy-preview:
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy_preview == true
+    needs: validate
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cloudflare
+    environment:
+      name: cloudflare-preview
+      url: https://social-media-mcp-server-preview.anonyemichael6.workers.dev
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@v5
+      - name: Validate required Cloudflare preview secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PREVIEW_HYPERDRIVE_CONFIG_ID: ${{ secrets.PREVIEW_HYPERDRIVE_CONFIG_ID }}
+        run: |
+          missing=()
+          [ -n "$CLOUDFLARE_API_TOKEN" ] || missing+=("CLOUDFLARE_API_TOKEN")
+          [ -n "$CLOUDFLARE_ACCOUNT_ID" ] || missing+=("CLOUDFLARE_ACCOUNT_ID")
+          [ -n "$PREVIEW_HYPERDRIVE_CONFIG_ID" ] || missing+=("PREVIEW_HYPERDRIVE_CONFIG_ID")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required GitHub Actions secret(s): ${missing[*]}"
+            exit 1
+          fi
+      - name: Install Worker dependencies
+        run: uv sync
+      - name: Inject preview Hyperdrive config ID
+        env:
+          PREVIEW_HYPERDRIVE_CONFIG_ID: ${{ secrets.PREVIEW_HYPERDRIVE_CONFIG_ID }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          cfg_id = os.environ["PREVIEW_HYPERDRIVE_CONFIG_ID"].strip()
+          p = Path("wrangler.toml")
+          text = p.read_text(encoding="utf-8")
+          placeholder = "REPLACE_WITH_PREVIEW_HYPERDRIVE_CONFIG_ID"
+          if placeholder not in text:
+              raise SystemExit(f"Missing placeholder {placeholder}")
+          p.write_text(text.replace(placeholder, cfg_id, 1), encoding="utf-8")
+          PY
+      - name: Deploy Worker to preview environment
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: uv run pywrangler deploy --env preview
+      - name: Smoke test preview deployment
+        run: |
+          BASE="https://social-media-mcp-server-preview.anonyemichael6.workers.dev"
+          curl -sfS "$BASE/health/live" | grep -q '"alive"'
+          curl -sfS "$BASE/health/ready" | grep -q '"ready"'
+          curl -sfS "$BASE/health" | grep -q '"execution_mode":"cloudflare_queues"'
+          curl -sfS "$BASE/.well-known/oauth-protected-resource" | grep -q '"resource"'
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$BASE/mcp")
+          test "$STATUS" = "401"
+          echo "Preview smoke tests passed (unauthenticated /mcp returned HTTP $STATUS)."

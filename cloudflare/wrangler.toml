@@ -67,7 +67,7 @@ id = "REPLACE_WITH_PREVIEW_HYPERDRIVE_CONFIG_ID"
 
 [[env.preview.r2_buckets]]
 binding = "MEDIA_BUCKET"
-bucket_name = "social-media-mcp"
+bucket_name = "social-media-mcp-preview"
 
 [[env.preview.queues.producers]]
 binding = "PUBLISH_QUEUE"

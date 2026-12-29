@@ -45,17 +45,27 @@ server. Do not provision paid database products or enable billing without explic
 - **Automated tests** (`tests/test_cloudflare_integration.py`, `cloudflare/test_runtime_config.py`):
   - Pure-Python image/video inspection, native R2 CRUD/signing/SSRF/tenant isolation/orphan cleanup, outbox+queue+cron E2E, duplicate delivery, cancel/reschedule race, dispatch failure backoff & DLQ, ambiguous 503 reconciliation, concurrent consumer race, DST/UTC boundary, all 5 platform adapters with `NativeR2Storage`, live X adapter with R2 bytes, FastAPI signed `/media/` + dashboard + `/ops/metrics`, MCP `stage_media_from_url` with R2, and `WorkerEntrypoint` contract tests.
 
-## Remaining live runtime gates (require Cloudflare account + PostgreSQL)
+## Provisioned Cloudflare resources (preview)
+
+Account: `db32c540f5724b352d75e613ed91e456` (`anonyemichael6.workers.dev`)
+
+- **R2 (existing):** `social-media-mcp` (top-level / future prod, `r2.dev` public URL disabled)
+- **R2 (preview, isolated):** `social-media-mcp-preview` (`WEUR`, Standard)
+- **Queue (preview):** `social-media-mcp-publish-preview` (`4b8513013c0f47bdaa2a5e3622f3a52e`, 24h retention)
+- **DLQ (preview):** `social-media-mcp-publish-preview-dlq` (`97bf378540e547f6838519de10cafc98`, 24h retention)
+- **Hyperdrive (preview):** Not yet created — requires an existing PostgreSQL database URL.
+
+## Remaining live runtime gates (require Cloudflare preview + PostgreSQL)
 
 Local automated tests pass in CPython with mocked Cloudflare bindings and SQLite. Before
-merging into `main` or enabling `DRY_RUN=false`, run these gates in a real Cloudflare
-preview environment:
+merging into `main` or enabling `DRY_RUN=false`:
 
 - [ ] Provision/select an approved PostgreSQL database and run `alembic upgrade head` against it.
-- [ ] Create Hyperdrive config (`HYPERDRIVE`), R2 bucket (`MEDIA_BUCKET`), Queues (`PUBLISH_QUEUE` + DLQ), and replace placeholder IDs in `cloudflare/wrangler.toml`.
-- [ ] Install Python 3.13, `uv`, and run `cd cloudflare && uv sync && uv run pywrangler dev` to verify Pyodide packaging and ASGI lifespan + FastMCP Streamable HTTP handshake.
-- [ ] Verify psycopg 3 binary compatibility and concurrent request behavior under Hyperdrive in the actual Workers runtime.
-- [ ] Deploy to `[env.preview]` with `DRY_RUN=true` and run live smoke tests across HTTP/MCP, dashboard login/CSRF/approve/cancel, signed R2 media delivery, Cron Trigger execution, Queue consumer + DLQ, and OAuth JWKS verification.
+- [ ] Create the preview Hyperdrive config (`HYPERDRIVE`) pointing to that PostgreSQL database.
+- [ ] Add GitHub Actions secrets: `CLOUDFLARE_API_TOKEN` (scoped Workers/R2/Queues/Hyperdrive token), `CLOUDFLARE_ACCOUNT_ID` (`db32c540f5724b352d75e613ed91e456`), and `PREVIEW_HYPERDRIVE_CONFIG_ID`.
+- [ ] Configure Worker secrets for `[env.preview]` (`FERNET_KEY`, `SESSION_SECRET`, `DASHBOARD_ADMIN_TOKEN`, `OAUTH_ISSUER_URL`, `OAUTH_JWKS_URL`, `OAUTH_AUDIENCE`, `ALLOWED_OWNER_SUB`, etc.) in the Cloudflare dashboard or via `wrangler secret put --env preview`.
+- [ ] Trigger `.github/workflows/cloudflare-worker.yml` via `workflow_dispatch` with `deploy_preview=true` (it runs `uv run pywrangler deploy --env preview` and smoke-tests `/health/live`, `/health/ready`, `/health`, `/.well-known/oauth-protected-resource`, and unauthenticated `/mcp` returning `401`).
+- [ ] Verify psycopg 3 binary compatibility and concurrent request behavior under Hyperdrive, dashboard login/CSRF/approve/cancel, signed R2 media delivery, Cron Trigger execution, Queue consumer + DLQ, and OAuth JWKS verification on preview.
 - [ ] Configure `MEDIA_VERIFIER_URL` if video uploads will be accepted on Workers.
 - [ ] Test rollback procedure before enabling `DRY_RUN=false` or production traffic.
 
