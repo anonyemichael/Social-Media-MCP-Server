@@ -465,7 +465,9 @@ def cleanup_orphaned_media(
     """
     referenced = select(PostQueue.id).where(PostQueue.media_id == StagedMedia.id).exists()
     candidates = session.execute(
-        select(StagedMedia).where(StagedMedia.created_at < older_than, ~referenced)
+        select(StagedMedia)
+        .where(StagedMedia.created_at < older_than, ~referenced)
+        .with_for_update(skip_locked=True)
     ).scalars().all()
     deleted = 0
     for media in candidates:
