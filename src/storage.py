@@ -361,10 +361,10 @@ def _inspect_video(file_path: Path, declared_mime: str) -> MediaMetadata:
     else:
         raise MediaInspectionError("Unsupported or unrecognized video container format.")
     declared = declared_mime.split(";", 1)[0].strip().lower()
-    if declared and declared not in {
-        "application/octet-stream", "binary/octet-stream", mime_type,
-        "video/x-m4v", "video/quicktime" if mime_type == "video/mp4" else mime_type,
-    }:
+    allowed_declared = {"application/octet-stream", "binary/octet-stream", mime_type}
+    if mime_type == "video/mp4":
+        allowed_declared.update({"video/x-m4v", "video/quicktime"})
+    if declared and declared not in allowed_declared:
         raise MediaInspectionError(
             f"Declared video MIME type {declared!r} does not match detected content {mime_type!r}."
         )
