@@ -131,7 +131,6 @@ class YouTubeAdapter(BaseSocialAdapter):
                 },
                 "status": {
                     "privacyStatus": self.settings.youtube_privacy_status,
-                    "selfDeclaredMadeForKids": False,
                 },
             }
 
