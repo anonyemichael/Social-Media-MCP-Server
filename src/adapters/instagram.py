@@ -23,7 +23,12 @@ from src.storage import StorageBackend
 
 class InstagramAdapter(BaseSocialAdapter):
     platform = Platform.INSTAGRAM
-    scopes = ("instagram_basic", "instagram_content_publish", "pages_show_list")
+    scopes = (
+        "instagram_basic",
+        "instagram_content_publish",
+        "pages_show_list",
+        "pages_read_engagement",
+    )
 
     def _auth_params(self, access_token: str) -> dict[str, str]:
         proof = hmac.new(
