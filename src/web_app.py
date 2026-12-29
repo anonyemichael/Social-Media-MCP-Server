@@ -518,6 +518,14 @@ def create_app() -> FastAPI:
             )
             if not post:
                 raise HTTPException(status_code=404, detail="Post not found.")
+            if post.platform == Platform.TIKTOK.value and tiktok_consent != "confirmed":
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "Confirm that this content should be sent to TikTok "
+                        "before approving Direct Post."
+                    ),
+                )
             if post.status != QueueStatus.PENDING_REVIEW:
                 raise HTTPException(
                     status_code=409, detail=f"Cannot approve post in status {post.status.value}."
@@ -528,7 +536,15 @@ def create_app() -> FastAPI:
                 AuditActor.WEB_ADMIN,
                 "post_approved",
                 queue_id=post.id,
-                details={"new_status": post.status.value},
+                details={
+                    "new_status": post.status.value,
+                    "tiktok_direct_post_consent": post.platform == Platform.TIKTOK.value,
+                    "tiktok_visibility_policy": (
+                        "configured_privacy_level_checked_against_creator_options"
+                        if post.platform == Platform.TIKTOK.value
+                        else None
+                    ),
+                },
             )
             card = _serialize_post(post)
         return templates.TemplateResponse(
