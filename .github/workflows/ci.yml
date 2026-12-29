@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: ["main"]
+    branches: ["main", "phase-8/mcp-tool-expansion"]
   pull_request:
     branches: ["main"]
 
