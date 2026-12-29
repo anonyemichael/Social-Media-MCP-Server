@@ -111,7 +111,9 @@ class OAuthJWTVerifier:
             raise AuthError("OAUTH_JWKS_URL is not configured.")
 
         try:
-            async with httpx.AsyncClient(timeout=10.0, follow_redirects=False, trust_env=False) as client:
+            async with httpx.AsyncClient(
+                timeout=10.0, follow_redirects=False, trust_env=False
+            ) as client:
                 resp = await client.get(self.jwks_url)
                 resp.raise_for_status()
                 jwks = resp.json()
