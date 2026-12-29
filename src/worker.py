@@ -265,7 +265,7 @@ async def process_claimed_post(
             ).encode("utf-8")
         ).hexdigest()
         stable_key = hashlib.sha256(
-            f"social-publish:{db_post.id}:{payload_fingerprint}".encode("utf-8")
+            f"social-publish:{db_post.id}:{payload_fingerprint}".encode()
         ).hexdigest()
         previous_number = session.execute(
             select(func.max(PublishAttempt.attempt_number)).where(
@@ -413,7 +413,9 @@ async def process_claimed_post(
             status_code = getattr(exc, "status_code", None)
             if status_code == 408 or (status_code is not None and status_code >= 500):
                 post.status = QueueStatus.RECONCILIATION_REQUIRED
-                post.error_message = "Provider server response was ambiguous; reconcile before retrying."
+                post.error_message = (
+                    "Provider server response was ambiguous; reconcile before retrying."
+                )
                 if attempt:
                     attempt.state = "ambiguous"
                     attempt.finished_at = utcnow()
