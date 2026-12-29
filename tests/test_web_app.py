@@ -18,6 +18,12 @@ def _extract_csrf(html: str) -> str:
     return match.group(1)
 
 
+def _extract_login_csrf(html: str) -> str:
+    match = re.search(r'name="csrf_token" value="([^"]+)"', html)
+    assert match is not None, "CSRF token missing in login HTML"
+    return match.group(1)
+
+
 def test_health_metadata_and_mcp_401_challenge(test_settings: object) -> None:
     app = create_app()
     with TestClient(app) as client:
@@ -78,13 +84,23 @@ def test_dashboard_login_csrf_and_approve_flow(
         assert redir.headers["cache-control"] == "no-store"
         assert redir.headers["location"] == "/login"
 
-        # Bad admin token returns 401
-        bad_login = client.post("/login", data={"admin_token": "wrong"}, follow_redirects=False)
+        # Login form issues a short-lived pre-authentication CSRF cookie/token.
+        login_page = client.get("/login")
+        login_csrf = _extract_login_csrf(login_page.text)
+
+        # Bad admin token returns 401 after CSRF validation.
+        bad_login = client.post(
+            "/login",
+            data={"admin_token": "wrong", "csrf_token": login_csrf},
+            follow_redirects=False,
+        )
         assert bad_login.status_code == 401
 
         # Valid login sets session cookie
         good_login = client.post(
-            "/login", data={"admin_token": "test-admin-secret-token"}, follow_redirects=False
+            "/login",
+            data={"admin_token": "test-admin-secret-token", "csrf_token": login_csrf},
+            follow_redirects=False
         )
         assert good_login.status_code == 303
         assert good_login.headers["location"] == "/dashboard"
@@ -105,7 +121,12 @@ def test_dashboard_login_csrf_and_approve_flow(
         assert client.get("/dashboard", follow_redirects=False).status_code == 303
 
         # Sign in again to continue the dashboard approval flow.
-        client.post("/login", data={"admin_token": "test-admin-secret-token"})
+        login_page = client.get("/login")
+        login_csrf = _extract_login_csrf(login_page.text)
+        client.post(
+            "/login",
+            data={"admin_token": "test-admin-secret-token", "csrf_token": login_csrf},
+        )
         dash = client.get("/dashboard?status=pending_review")
         csrf = _extract_csrf(dash.text)
 
