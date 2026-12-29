@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import timedelta
-from pathlib import Path
 from urllib.parse import quote, urlencode, urlparse
 
 from src.adapters.base import (
@@ -18,7 +17,7 @@ from src.adapters.base import (
     raise_for_platform_response,
 )
 from src.db import MediaType, Platform, PostQueue, SocialAccount, StagedMedia, utcnow
-from src.storage import StorageBackend
+from src.storage import StorageBackend, read_storage_bytes
 
 AUTH_URL = "https://www.linkedin.com/oauth/v2/authorization"
 TOKEN_URL = "https://www.linkedin.com/oauth/v2/accessToken"
@@ -143,127 +142,119 @@ class LinkedInAdapter(BaseSocialAdapter):
     async def _upload_image(
         self, access_token: str, author_urn: str, media: StagedMedia, storage: StorageBackend
     ) -> str:
-        temp_path: Path | None = None
-        try:
-            temp_path = storage.download_to_temp(media.r2_key)
-            raw = temp_path.read_bytes()
-            async with self._client(timeout=120.0) as client:
-                init_resp = await client.post(
-                    f"{API_BASE}/images?action=initializeUpload",
-                    headers=self._rest_headers(access_token),
-                    json={"initializeUploadRequest": {"owner": author_urn}},
+        raw = await read_storage_bytes(
+            storage, media.r2_key, max_bytes=self.settings.max_media_bytes
+        )
+        async with self._client(timeout=120.0) as client:
+            init_resp = await client.post(
+                f"{API_BASE}/images?action=initializeUpload",
+                headers=self._rest_headers(access_token),
+                json={"initializeUploadRequest": {"owner": author_urn}},
+            )
+            raise_for_platform_response(init_resp, "LinkedIn image init")
+            val = init_resp.json().get("value", {})
+            upload_url = val.get("uploadUrl")
+            image_urn = val.get("image")
+            if not upload_url or not image_urn:
+                raise PermanentPublishError(
+                    "LinkedIn image init returned incomplete upload details."
                 )
-                raise_for_platform_response(init_resp, "LinkedIn image init")
-                val = init_resp.json().get("value", {})
-                upload_url = val.get("uploadUrl")
-                image_urn = val.get("image")
-                if not upload_url or not image_urn:
-                    raise PermanentPublishError(
-                        "LinkedIn image init returned incomplete upload details."
-                    )
-                upload_url = self._validated_upload_url(str(upload_url))
+            upload_url = self._validated_upload_url(str(upload_url))
 
-                put_resp = await client.put(
-                    upload_url,
-                    headers={
-                        "Authorization": f"Bearer {access_token}",
-                        "Content-Type": media.mime_type,
-                    },
-                    content=raw,
-                )
-                raise_for_platform_response(put_resp, "LinkedIn image binary upload")
-            return str(image_urn)
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+            put_resp = await client.put(
+                upload_url,
+                headers={
+                    "Authorization": f"Bearer {access_token}",
+                    "Content-Type": media.mime_type,
+                },
+                content=raw,
+            )
+            raise_for_platform_response(put_resp, "LinkedIn image binary upload")
+        return str(image_urn)
 
     async def _upload_video(
         self, access_token: str, author_urn: str, media: StagedMedia, storage: StorageBackend
     ) -> str:
-        temp_path: Path | None = None
-        try:
-            temp_path = storage.download_to_temp(media.r2_key)
-            raw = temp_path.read_bytes()
-            headers = self._rest_headers(access_token)
-            async with self._client(timeout=180.0) as client:
-                init_resp = await client.post(
-                    f"{API_BASE}/videos?action=initializeUpload",
-                    headers=headers,
-                    json={
-                        "initializeUploadRequest": {
-                            "owner": author_urn,
-                            "fileSizeBytes": len(raw),
-                            "uploadCaptions": False,
-                            "uploadThumbnail": False,
-                        }
+        raw = await read_storage_bytes(
+            storage, media.r2_key, max_bytes=self.settings.max_media_bytes
+        )
+        headers = self._rest_headers(access_token)
+        async with self._client(timeout=180.0) as client:
+            init_resp = await client.post(
+                f"{API_BASE}/videos?action=initializeUpload",
+                headers=headers,
+                json={
+                    "initializeUploadRequest": {
+                        "owner": author_urn,
+                        "fileSizeBytes": len(raw),
+                        "uploadCaptions": False,
+                        "uploadThumbnail": False,
+                    }
+                },
+            )
+            raise_for_platform_response(init_resp, "LinkedIn video init")
+            val = init_resp.json().get("value", {})
+            video_urn = val.get("video")
+            upload_token = val.get("uploadToken", "")
+            instructions = val.get("uploadInstructions", [])
+            if not video_urn or not instructions:
+                raise PermanentPublishError(f"LinkedIn video init invalid response: {val}")
+
+            etags: list[str] = []
+            for part in instructions:
+                start = int(part["firstByte"])
+                end = int(part["lastByte"]) + 1
+                chunk = raw[start:end]
+                upload_url = self._validated_upload_url(str(part["uploadUrl"]))
+                put_resp = await client.put(
+                    upload_url,
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Content-Type": "application/octet-stream",
                     },
+                    content=chunk,
                 )
-                raise_for_platform_response(init_resp, "LinkedIn video init")
-                val = init_resp.json().get("value", {})
-                video_urn = val.get("video")
-                upload_token = val.get("uploadToken", "")
-                instructions = val.get("uploadInstructions", [])
-                if not video_urn or not instructions:
-                    raise PermanentPublishError(f"LinkedIn video init invalid response: {val}")
-
-                etags: list[str] = []
-                for part in instructions:
-                    start = int(part["firstByte"])
-                    end = int(part["lastByte"]) + 1
-                    chunk = raw[start:end]
-                    upload_url = self._validated_upload_url(str(part["uploadUrl"]))
-                    put_resp = await client.put(
-                        upload_url,
-                        headers={
-                            "Authorization": f"Bearer {access_token}",
-                            "Content-Type": "application/octet-stream",
-                        },
-                        content=chunk,
+                raise_for_platform_response(put_resp, "LinkedIn video chunk upload")
+                etag = put_resp.headers.get("etag", "")
+                if not etag:
+                    raise TransientPublishError(
+                        "LinkedIn video part upload did not return its required ETag."
                     )
-                    raise_for_platform_response(put_resp, "LinkedIn video chunk upload")
-                    etag = put_resp.headers.get("etag", "")
-                    if not etag:
-                        raise TransientPublishError(
-                            "LinkedIn video part upload did not return its required ETag."
-                        )
-                    etags.append(etag)
+                etags.append(etag)
 
-                fin_resp = await client.post(
-                    f"{API_BASE}/videos?action=finalizeUpload",
+            fin_resp = await client.post(
+                f"{API_BASE}/videos?action=finalizeUpload",
+                headers=headers,
+                json={
+                    "finalizeUploadRequest": {
+                        "video": video_urn,
+                        "uploadToken": upload_token,
+                        "uploadedPartIds": etags,
+                    }
+                },
+            )
+            raise_for_platform_response(fin_resp, "LinkedIn video finalize")
+
+            encoded_urn = quote(video_urn, safe="")
+
+            async def check_video() -> tuple[str, dict[str, object]]:
+                st_resp = await client.get(
+                    f"{API_BASE}/videos/{encoded_urn}",
                     headers=headers,
-                    json={
-                        "finalizeUploadRequest": {
-                            "video": video_urn,
-                            "uploadToken": upload_token,
-                            "uploadedPartIds": etags,
-                        }
-                    },
                 )
-                raise_for_platform_response(fin_resp, "LinkedIn video finalize")
+                raise_for_platform_response(st_resp, "LinkedIn video status")
+                payload = st_resp.json()
+                return str(payload.get("status", "PROCESSING")), payload
 
-                encoded_urn = quote(video_urn, safe="")
+            await poll_until_ready(
+                check_video,
+                ready_states={"AVAILABLE"},
+                failed_states={"PROCESSING_FAILED"},
+                timeout_seconds=self.settings.media_poll_timeout_seconds,
+                context="LinkedIn video processing",
+            )
 
-                async def check_video() -> tuple[str, dict[str, object]]:
-                    st_resp = await client.get(
-                        f"{API_BASE}/videos/{encoded_urn}",
-                        headers=headers,
-                    )
-                    raise_for_platform_response(st_resp, "LinkedIn video status")
-                    payload = st_resp.json()
-                    return str(payload.get("status", "PROCESSING")), payload
-
-                await poll_until_ready(
-                    check_video,
-                    ready_states={"AVAILABLE"},
-                    failed_states={"PROCESSING_FAILED"},
-                    timeout_seconds=self.settings.media_poll_timeout_seconds,
-                    context="LinkedIn video processing",
-                )
-
-            return str(video_urn)
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+        return str(video_urn)
 
     async def publish(
         self,

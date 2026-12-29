@@ -23,9 +23,11 @@ from src.config import Settings, get_settings
 from src.db import (
     AuditActor,
     AuditLog,
+    OutboxStatus,
     Platform,
     PostQueue,
     PublishAttempt,
+    PublishOutbox,
     QueueStatus,
     SocialAccount,
     StagedMedia,
@@ -36,8 +38,10 @@ from src.db import (
     log_audit,
     utcnow,
 )
-from src.mcp_server import mcp
+from src.mcp_server import _get_storage, mcp
 from src.observability import RequestTimer, configure_logging, new_request_id, request_id_var
+from src.outbox import cancel_pending_outbox_for_post
+from src.r2_storage import NativeR2Storage, R2Error, verify_signed_media_request
 from src.security import (
     AuthError,
     OAuthJWTVerifier,
@@ -303,15 +307,47 @@ def create_app() -> FastAPI:
             "database": db_ok,
             "dry_run": current_settings.dry_run,
             "auth_enabled": not current_settings.auth_disabled,
+            "execution_mode": current_settings.execution_mode,
         }
+
+    @app.get("/media/{key:path}")
+    async def serve_signed_media(
+        key: str,
+        exp: int = Query(...),
+        sig: str = Query(...),
+    ) -> Response:
+        """Serve R2-stored media only when authorized by a valid expiring HMAC signature."""
+        current_settings = get_settings()
+        if not verify_signed_media_request(key, exp, sig, current_settings.session_secret):
+            raise HTTPException(status_code=403, detail="Invalid or expired media signature.")
+        storage = _get_storage()
+        if not isinstance(storage, NativeR2Storage):
+            raise HTTPException(status_code=404, detail="Signed R2 media delivery is unavailable.")
+        try:
+            data, content_type = await storage.get_object_with_metadata(
+                key, max_bytes=current_settings.max_media_bytes
+            )
+        except R2Error as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Media object not found.") from exc
+        return Response(
+            content=data,
+            media_type=content_type,
+            headers={
+                "Cache-Control": "private, max-age=300",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
 
     @app.get("/ops/metrics")
     async def operational_metrics(
         admin: dict[str, Any] = Depends(require_admin),
     ) -> dict[str, Any]:
         """Return safe operational counters; this endpoint is admin-authenticated."""
+        current_settings = get_settings()
         now = utcnow()
-        stale_before = now - timedelta(seconds=settings.worker_heartbeat_stale_seconds)
+        stale_before = now - timedelta(seconds=current_settings.worker_heartbeat_stale_seconds)
         with get_session() as session:
             queue_counts = {
                 status.value: int(count)
@@ -326,6 +362,14 @@ def create_app() -> FastAPI:
                 for state, count in session.execute(
                     select(PublishAttempt.state, func.count(PublishAttempt.id)).group_by(
                         PublishAttempt.state
+                    )
+                ).all()
+            }
+            outbox_counts = {
+                status.value: int(count)
+                for status, count in session.execute(
+                    select(PublishOutbox.status, func.count(PublishOutbox.id)).group_by(
+                        PublishOutbox.status
                     )
                 ).all()
             }
@@ -345,10 +389,12 @@ def create_app() -> FastAPI:
             ]
         return {
             "generated_at_utc": now.isoformat(),
+            "execution_mode": current_settings.execution_mode,
             "queue_by_status": queue_counts,
+            "outbox_by_status": outbox_counts,
             "publish_attempts_by_state": attempt_counts,
             "workers": worker_status,
-            "worker_stale_after_seconds": settings.worker_heartbeat_stale_seconds,
+            "worker_stale_after_seconds": current_settings.worker_heartbeat_stale_seconds,
         }
 
     @app.get("/.well-known/oauth-protected-resource")
@@ -485,6 +531,12 @@ def create_app() -> FastAPI:
                     .group_by(PostQueue.status)
                 ).all()
             )
+            outbox_counts = dict(
+                session.execute(
+                    select(PublishOutbox.status, func.count(PublishOutbox.id))
+                    .group_by(PublishOutbox.status)
+                ).all()
+            )
             recent_media = (
                 session.execute(
                     select(StagedMedia)
@@ -519,6 +571,11 @@ def create_app() -> FastAPI:
                     status.value: int(queue_counts.get(status, 0))
                     for status in QueueStatus
                 },
+                "outbox_counts": {
+                    st.value: int(outbox_counts.get(st, 0))
+                    for st in OutboxStatus
+                },
+                "execution_mode": current_settings.execution_mode,
                 "recent_media": [
                     {
                         "id": str(media.id),
@@ -610,6 +667,7 @@ def create_app() -> FastAPI:
                     status_code=409, detail=f"Cannot reject post in status {post.status.value}."
                 )
             post.status = QueueStatus.REJECTED
+            cancel_pending_outbox_for_post(session, post.id, reason="post_rejected")
             log_audit(
                 session,
                 AuditActor.WEB_ADMIN,
@@ -766,6 +824,7 @@ def create_app() -> FastAPI:
             previous_status = post.status.value
             post.status = QueueStatus.CANCELLED
             post.error_message = None
+            cancel_pending_outbox_for_post(session, post.id, reason="post_cancelled")
             log_audit(
                 session,
                 AuditActor.WEB_ADMIN,
@@ -832,6 +891,9 @@ def create_app() -> FastAPI:
                         status_code=400, detail="Scheduled time must be in the future."
                     )
                 post.scheduled_for_utc = dt
+            cancel_pending_outbox_for_post(
+                session, post.id, reason="post_edited_or_rescheduled"
+            )
             log_audit(
                 session,
                 AuditActor.WEB_ADMIN,

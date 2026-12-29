@@ -69,6 +69,7 @@ def register_analytics_tools(mcp: Any) -> None:
             return {"ok": False, "error": str(exc)}
         settings = get_settings()
         cipher = TokenCipher(settings.fernet_key)
+        # Phase A: short DB read to load matching posts (no network I/O under DB lock).
         with get_session() as session:
             account = session.execute(
                 select(SocialAccount).where(
@@ -99,11 +100,23 @@ def register_analytics_tools(mcp: Any) -> None:
                     "ok": True, "created": 0, "next_offset": None,
                     "message": "No real published posts matched.",
                 }
+            account_id_val = account.id
+            account_platform = account.platform
+            account_extra = dict(account.extra_metadata or {})
+            post_targets = [
+                (p.id, str(p.platform_post_id), ensure_utc(p.published_at))
+                for p in posts
+            ]
 
-            adapter = get_adapter(account.platform, settings)
+        adapter = get_adapter(account_platform, settings)
+        # Phase B: token refresh inside short DB session.
+        with get_session() as session:
+            db_account = session.get(SocialAccount, account_id_val)
+            if not db_account or not db_account.is_active:
+                return {"ok": False, "error": "Active social account not found."}
             try:
                 token = await ensure_fresh_token(
-                    session, account, cipher, adapter, dry_run=False
+                    session, db_account, cipher, adapter, dry_run=False
                 )
             except AdapterError:
                 return {
@@ -113,27 +126,34 @@ def register_analytics_tools(mcp: Any) -> None:
                     ),
                 }
 
-            created: list[dict[str, Any]] = []
-            for post in posts:
-                try:
-                    result = await collect_post_metrics(
-                        account.platform,
-                        token,
-                        str(post.platform_post_id),
-                        ensure_utc(post.published_at),
-                        settings,
-                        extra_metadata=account.extra_metadata,
-                    )
-                except (AnalyticsError, httpx.HTTPError, ValueError, TypeError, KeyError):
-                    result = {
-                        "status": "error", "metrics": {}, "available_metrics": [],
-                        "reason": "The provider analytics response could not be processed.",
-                        "source": "official_platform_api",
-                    }
+        # Phase C: collect metrics from provider API with no DB connection held open.
+        collected: list[tuple[uuid.UUID, str, dict[str, Any]]] = []
+        for target_post_id, platform_post_id, published_at in post_targets:
+            try:
+                result = await collect_post_metrics(
+                    account_platform,
+                    token,
+                    platform_post_id,
+                    published_at,
+                    settings,
+                    extra_metadata=account_extra,
+                )
+            except (AnalyticsError, httpx.HTTPError, ValueError, TypeError, KeyError):
+                result = {
+                    "status": "error", "metrics": {}, "available_metrics": [],
+                    "reason": "The provider analytics response could not be processed.",
+                    "source": "official_platform_api",
+                }
+            collected.append((target_post_id, platform_post_id, result))
+
+        # Phase D: persist immutable analytics snapshots in a short DB transaction.
+        created: list[dict[str, Any]] = []
+        with get_session() as session:
+            for target_post_id, platform_post_id, result in collected:
                 snapshot = AnalyticsSnapshot(
-                    post_queue_id=post.id,
-                    account_id=account.id,
-                    platform=account.platform.value,
+                    post_queue_id=target_post_id,
+                    account_id=account_id_val,
+                    platform=account_platform.value,
                     captured_at=utcnow(),
                     status=result["status"],
                     metrics=result["metrics"],
@@ -145,18 +165,18 @@ def register_analytics_tools(mcp: Any) -> None:
                 session.flush()
                 created.append({
                     "snapshot_id": str(snapshot.id),
-                    "queue_id": str(post.id),
-                    "platform_post_id": post.platform_post_id,
+                    "queue_id": str(target_post_id),
+                    "platform_post_id": platform_post_id,
                     "status": snapshot.status,
                     "available_metrics": snapshot.available_metrics,
                     "reason": snapshot.reason,
                 })
-            return {
-                "ok": True,
-                "created": len(created),
-                "snapshots": created,
-                "next_offset": bounded_offset + len(created) if has_more else None,
-            }
+        return {
+            "ok": True,
+            "created": len(created),
+            "snapshots": created,
+            "next_offset": bounded_offset + len(created) if has_more else None,
+        }
 
     @mcp.tool()
     def get_analytics_report(

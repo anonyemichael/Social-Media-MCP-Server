@@ -1,158 +1,79 @@
 # Cloudflare migration hand-off
 
-This document is the authoritative hand-off for continuing this work. Read it before
-creating resources, adding secrets, merging this branch, or enabling production traffic.
+This document is the authoritative hand-off for continuing and verifying this branch
+(`cloudflare/workers-d1-migration`). **Do not merge into `main` until all release gates,
+including live Cloudflare preview runtime verification, pass.**
 
 ## Chosen architecture
 
-- **Compute:** Cloudflare Python Workers (ASGI entrypoint for the existing FastAPI app).
-- **Relational database:** PostgreSQL reached through Cloudflare Hyperdrive.
-- **Media object storage:** Cloudflare R2 (native R2 binding preferred over boto3/S3 signing).
-- **Publishing jobs:** Cloudflare Queues, backed by a PostgreSQL transactional outbox.
-- **Scheduled work:** Cron Triggers enqueue due work; consumers perform publishing.
-- **Cache/rate-limit support:** Workers KV only where durable correctness is not required.
-- **Source of truth:** PostgreSQL. Do not port to D1 as part of this plan unless PostgreSQL
-  becomes unavailable or unaffordable and a separately reviewed data migration is approved.
+- **Compute:** Cloudflare Python Workers (`Default(WorkerEntrypoint)` handling `fetch`, `queue`, and `scheduled`).
+- **Relational database:** PostgreSQL reached through Cloudflare Hyperdrive (`DB_USE_NULL_POOL=true` so Hyperdrive handles pooling externally).
+- **Media object storage:** Cloudflare R2 native binding (`src/r2_storage.py`, zero `boto3`, zero temp files) with pure-Python image header inspection (`src/media_inspect.py`), fail-closed remote video metadata verification (`MEDIA_VERIFIER_URL`), and expiring HMAC-SHA256 signed `/media/{key}` delivery.
+- **Publishing jobs:** Cloudflare Queues (`PUBLISH_QUEUE` + DLQ) backed by a PostgreSQL transactional outbox (`publish_outbox`, Alembic revision `0005_publish_outbox`).
+- **Scheduled work:** Cron Triggers (`* * * * *` for stale recovery + outbox enqueue/dispatch + heartbeat; `0 3 * * *` for daily orphaned R2 media cleanup).
+- **Source of truth:** PostgreSQL. Do not port to D1 as part of this branch.
 
-Hyperdrive is a connection pool/proxy, not a database. It needs an existing PostgreSQL
-server. The PlanetScale creation option in the Cloudflare dashboard creates a separately
-billed database product. Do not click through provisioning or enable billing without first
-checking the current provider pricing and getting approval.
+Hyperdrive is a connection pool/proxy, not a database. It requires an existing PostgreSQL
+server. Do not provision paid database products or enable billing without explicit approval.
 
-## What exists on this branch
+## Implemented on this branch
 
-- `worker.py`: ASGI entrypoint wrapping `src.web_app.create_app()`.
-- `runtime_config.py`: tested pure helpers for Worker binding mapping and PostgreSQL URL
-  normalization; it refuses to fall back to SQLite if Hyperdrive is missing.
-- `wrangler.toml`: Hyperdrive binding placeholder, production-safe defaults, no automatic
-  production routing.
-- `pyproject.toml`: Worker runtime dependencies plus the root application package.
-- `.github/workflows/cloudflare-worker.yml`: validation workflow and gated manual deployment
-  placeholder. Deployment must remain disabled until the completion gates below pass.
-- `test_runtime_config.py`: CPython unit tests for fail-closed DB configuration.
+- **Unified Worker entrypoint** (`cloudflare/worker.py`):
+  - `Default(WorkerEntrypoint)` implementing `fetch` (FastAPI + MCP via `workers.asgi`), `queue` (idempotent publish consumer + DLQ handler with explicit per-message `ack()` / `retry()`), and `scheduled` (UTC Cron scheduler + daily R2 orphan cleanup).
+  - Dynamic settings provider (`src/config.py:set_settings_provider`) ensures every module receives active Worker bindings and fails closed if `HYPERDRIVE` is missing.
+  - Lazy imports for `boto3` and `Pillow` in `src/storage.py` so Worker runtime imports succeed without native S3/imaging dependencies.
+- **Database & Hyperdrive** (`src/db.py`, `alembic/versions/0005_publish_outbox.py`, `cloudflare/runtime_config.py`):
+  - `normalize_hyperdrive_url` (forces `postgresql+psycopg://`, rejects SQLite/non-PG).
+  - `NullPool` support (`DB_USE_NULL_POOL=true`) and automatic engine reconfiguration if Hyperdrive URL changes.
+  - `publish_outbox` table with single linear Alembic head (`0005_publish_outbox`) and PostgreSQL offline DDL verified.
+  - Split DB sessions from external HTTP I/O in `src/analytics_tools.py` (no connection held open across provider calls).
+- **Native R2 storage & pure-Python inspection** (`src/r2_storage.py`, `src/media_inspect.py`):
+  - Async R2 binding adapter (`put_bytes`, `get_bytes`, `get_object_with_metadata`, `head_object`, `list_keys`, `delete_object_async`), key traversal rejection, `max_bytes` checks, SSRF & redirect-hop validation, SHA-256 deduplication strictly scoped by `owner_sub` (fixing cross-tenant dedupe theft in both `src/r2_storage.py` and `src/storage.py`).
+  - Pure-Python image verification (PNG, GIF, JPEG, WebP) with decompression-bomb bounds and MIME mismatch rejection.
+  - Video metadata verification fails closed unless `MEDIA_VERIFIER_URL` is configured (never silently accepts unverified video).
+  - HMAC-SHA256 signed `/media/{key}` delivery endpoint in `src/web_app.py`.
+- **Platform adapters** (`src/adapters/{youtube,tiktok,x_twitter,linkedin}.py`):
+  - Switched from local temp files (`download_to_temp`) to bounded `read_storage_bytes(...)` across all media-uploading adapters.
+- **Transactional outbox, Queues & Cron** (`src/outbox.py`, `src/mcp_server.py`, `src/web_app.py`, `src/templates/dashboard.html`):
+  - Atomic `enqueue_due_posts_to_outbox` (UTC priority ordering, `FOR UPDATE SKIP LOCKED` on PostgreSQL) -> commit -> `dispatch_pending_outbox` with exponential backoff and DLQ escalation.
+  - Idempotent `consume_publish_message` checking `outbox` and `post_queue` state/schedule inside row-locked transactions: duplicate delivery is a no-op; cancelled/rejected/rescheduled posts ACK without publishing; ambiguous provider errors move to `RECONCILIATION_REQUIRED` + `DEAD_LETTER` without blind retries.
+  - `cancel_pending_outbox_for_post` integrated into dashboard reject/cancel/edit and MCP reject/cancel/edit flows.
+  - Dashboard and `/ops/metrics` surface `execution_mode`, `outbox_by_status`, and `cloudflare-cron` heartbeat health.
+- **Wrangler config & observability** (`cloudflare/wrangler.toml`):
+  - Logs AND traces enabled (`[observability]` + `[observability.traces]`).
+  - `[[hyperdrive]]`, `[[r2_buckets]]`, `[[queues.producers]]`, `[[queues.consumers]]` (main + DLQ), `[triggers] crons`, `[env.preview]` isolated preview config, and safe production defaults (`DRY_RUN="true"`, `AUTH_DISABLED="false"`, `ALLOW_MCP_APPROVAL="false"`).
+- **Automated tests** (`tests/test_cloudflare_integration.py`, `cloudflare/test_runtime_config.py`):
+  - Pure-Python image/video inspection, native R2 CRUD/signing/SSRF/tenant isolation/orphan cleanup, outbox+queue+cron E2E, duplicate delivery, cancel/reschedule race, dispatch failure backoff & DLQ, ambiguous 503 reconciliation, concurrent consumer race, DST/UTC boundary, all 5 platform adapters with `NativeR2Storage`, live X adapter with R2 bytes, FastAPI signed `/media/` + dashboard + `/ops/metrics`, MCP `stage_media_from_url` with R2, and `WorkerEntrypoint` contract tests.
 
-## Current completion state
+## Remaining live runtime gates (require Cloudflare account + PostgreSQL)
 
-This is a **compatibility foundation**, not a finished Cloudflare port. The current CI passing
-proves the existing application tests and basic Worker syntax/dependency setup pass; it does
-not prove the app runs inside the Cloudflare runtime. No Cloudflare account resource was
-created and no production deployment has happened.
+Local automated tests pass in CPython with mocked Cloudflare bindings and SQLite. Before
+merging into `main` or enabling `DRY_RUN=false`, run these gates in a real Cloudflare
+preview environment:
 
-## Required work, in order
+- [ ] Provision/select an approved PostgreSQL database and run `alembic upgrade head` against it.
+- [ ] Create Hyperdrive config (`HYPERDRIVE`), R2 bucket (`MEDIA_BUCKET`), Queues (`PUBLISH_QUEUE` + DLQ), and replace placeholder IDs in `cloudflare/wrangler.toml`.
+- [ ] Install Python 3.13, `uv`, and run `cd cloudflare && uv sync && uv run pywrangler dev` to verify Pyodide packaging and ASGI lifespan + FastMCP Streamable HTTP handshake.
+- [ ] Verify psycopg 3 binary compatibility and concurrent request behavior under Hyperdrive in the actual Workers runtime.
+- [ ] Deploy to `[env.preview]` with `DRY_RUN=true` and run live smoke tests across HTTP/MCP, dashboard login/CSRF/approve/cancel, signed R2 media delivery, Cron Trigger execution, Queue consumer + DLQ, and OAuth JWKS verification.
+- [ ] Configure `MEDIA_VERIFIER_URL` if video uploads will be accepted on Workers.
+- [ ] Test rollback procedure before enabling `DRY_RUN=false` or production traffic.
 
-### 1. Runtime compatibility proof
-- [ ] Pin the supported Workers Python runtime/toolchain versions and document the tested
-  compatibility date.
-- [ ] Build and run the Worker locally with `pywrangler dev`.
-- [ ] Verify ASGI lifespan behaviour and that FastMCP session manager starts correctly.
-- [ ] Verify the MCP Streamable HTTP handshake, initialized notification, tool listing,
-  tool invocation, auth challenge and DNS-rebinding/Host checks.
-- [ ] Verify FastAPI templates/static assets and every dashboard route.
-- [ ] Test startup failure when required secrets or Hyperdrive are missing.
+## Local verification commands
 
-### 2. PostgreSQL / Hyperdrive
-- [ ] Choose an existing PostgreSQL provider that fits the budget. Hyperdrive does not supply
-  PostgreSQL. If a free provider is chosen, verify its current inactivity/expiry limits.
-- [ ] Create Hyperdrive config against that PostgreSQL endpoint; keep origin credentials in
-  Cloudflare, never in Git.
-- [ ] Verify psycopg 3 binary compatibility in Workers. Confirm connection reuse, transaction
-  semantics, prepared statements, timeouts and error recovery.
-- [ ] Audit sync SQLAlchemy work executed inside async FastAPI routes. Measure event-loop
-  blocking and concurrent requests under Workers. Do not add a process-global lock as a
-  workaround. Move blocking DB operations to a supported execution pattern or refactor
-  affected handlers to async SQLAlchemy if needed.
-- [ ] Run all Alembic migrations against a disposable PostgreSQL database and validate every
-  index, constraint, enum and JSONB expression.
-- [ ] Test pool limits and Hyperdrive limits under concurrency.
-
-### 3. R2 media adapter
-- [ ] Replace boto3 operations with a native R2 binding adapter.
-- [ ] Preserve tenant ownership checks, object key randomization, bounded streaming, download
-  timeouts, MIME sniffing, checksums, file size limits and SSRF/DNS-rebinding/redirect checks.
-- [ ] Do not buffer unbounded media in Worker memory.
-- [ ] Remove local temporary-file assumptions and subprocess/ffprobe usage.
-- [ ] Implement video metadata verification using a compatible service/runtime or explicitly
-  reject video uploads until verification is available. Never accept unverified video silently.
-- [ ] Test upload, download, deletion, orphan cleanup, presigned/public delivery and cross-tenant
-  access denial.
-
-### 4. Durable publishing and recovery
-- [ ] Add an outbox table and transactional outbox repository in PostgreSQL.
-- [ ] Enqueue only after the database transaction commits.
-- [ ] Implement Queue producer and consumer with bounded batch sizes, retry policy and DLQ.
-- [ ] Make consumer idempotent using persisted attempt identity; duplicate Queue delivery must
-  not cause a duplicate provider post.
-- [ ] Reconcile uncertain provider outcomes before retrying.
-- [ ] Persist state transitions and audit records before/after every provider side effect.
-- [ ] Keep `DRY_RUN=true` until all provider credentials, approval controls and recovery tests
-  pass.
-
-### 5. Scheduling
-- [ ] Add Cron Trigger to find due approved posts in UTC and enqueue outbox jobs.
-- [ ] Ensure reschedule/cancel races cannot publish stale jobs.
-- [ ] Preserve priority, per-account limits, concurrency controls and duplicate prevention.
-- [ ] Test daylight-saving transitions and UTC boundaries.
-
-### 6. Platform API compatibility
-- [ ] Verify YouTube, TikTok, Instagram, X and LinkedIn adapters under Workers outbound
-  networking, redirect, timeout, payload-size and upload constraints.
-- [ ] Test token refresh races and encrypted token persistence.
-- [ ] Keep provider-specific permission/scopes and API compliance checks intact.
-
-### 7. Security and observability
-- [ ] Port OAuth issuer/audience/JWKS verification, PKCE, CSRF, cookie security and callback
-  allowlists.
-- [ ] Verify tenant isolation on every route and MCP tool using negative cross-tenant tests.
-- [ ] Add structured logs with request/correlation IDs; never log tokens or media URLs containing
-  secrets.
-- [ ] Configure usage alerts/limits for Workers, Hyperdrive, Queues and R2; document overage
-  behaviour and fail-safe handling.
-
-### 8. Release gates
-- [ ] All existing repository tests pass.
-- [ ] Worker runtime smoke tests pass on Cloudflare preview.
-- [ ] MCP protocol and dashboard tests pass.
-- [ ] PostgreSQL migrations and concurrent transaction tests pass.
-- [ ] R2 security and media tests pass.
-- [ ] Queue duplicate-delivery, crash-recovery, retry and DLQ tests pass.
-- [ ] OAuth and cross-tenant security tests pass.
-- [ ] All five provider adapter contract tests pass.
-- [ ] Staging smoke tests pass with dry-run publishing.
-- [ ] A rollback procedure is tested.
-- [ ] Only then enable live publishing and production traffic.
-
-## Continue locally
-
-From the repository root:
+From repository root:
 
 ```bash
-cd cloudflare
-uv sync
-uv run pytest test_runtime_config.py -q
-uv run python -m compileall -q worker.py runtime_config.py ../src
-uv run pywrangler dev
+pytest -q tests/test_cloudflare_integration.py
+PYTHONPATH=cloudflare pytest -q cloudflare/test_runtime_config.py
+ruff check src tests cloudflare
+alembic -x url=postgresql+psycopg://user:pass@localhost:5432/social_mcp upgrade head --sql > /dev/null
+python -m compileall -q cloudflare/worker.py cloudflare/runtime_config.py src
 ```
 
-Use local test credentials and a disposable PostgreSQL database. Never paste secrets into
-ChatGPT, issues, PR comments or committed files.
+From `cloudflare/` (with Python 3.13 + `uv`):
 
-## Cloudflare setup checklist (only after runtime proof)
-
-1. Create/choose a PostgreSQL database with a verified acceptable price and retention policy.
-2. Create Hyperdrive config and note its ID.
-3. Create an R2 bucket and configure the native binding when the adapter is implemented.
-4. Create Queues and a dead-letter queue after the outbox consumer is implemented.
-5. Add Cron only after scheduler tests pass.
-6. Configure Worker variables and secrets using the Cloudflare dashboard or Wrangler secret
-   commands. Do not place secret values in `wrangler.toml`.
-7. Deploy to a preview Worker first, run smoke tests, then explicitly promote to production.
-
-## Important limitations
-
-- A passing GitHub Actions syntax check is not proof of Cloudflare runtime compatibility.
-- A passing existing CI suite is not proof of the new runtime works.
-- Hyperdrive is not a free PostgreSQL database; check the chosen database provider.
-- Free-tier quotas and expiry rules can change. Verify them in official product pricing before
-  deployment.
-- Do not switch to D1 merely to avoid choosing a PostgreSQL provider; D1 requires a separate
-  schema/query/transaction migration and new parity tests.
+```bash
+uv sync
+uv run pywrangler dev
+```

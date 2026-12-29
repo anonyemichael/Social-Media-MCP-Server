@@ -34,34 +34,19 @@ The GitHub workflow currently validates dependencies, configuration tests and sy
 
 ## Current branch status
 
-The Worker entrypoint and Hyperdrive binding are a deployment foundation, not a completed
-production port. **Do not expose this Worker to production traffic yet.** The following
-compatibility work is mandatory before deployment:
+All Cloudflare architecture components are implemented and integrated on
+`cloudflare/workers-d1-migration` (Worker `fetch`/`queue`/`scheduled` entrypoint, Hyperdrive
+URL normalization & `NullPool`, Alembic `0005_publish_outbox`, native R2 binding adapter +
+signed `/media/` delivery, pure-Python image inspection & fail-closed remote video verifier,
+transactional outbox + Queue consumer/DLQ, Cron scheduler, temp-file-free platform adapters,
+tenant-safe media deduplication, dashboard/metrics outbox integration, and observability logs
+and traces).
 
-1. **Database concurrency:** Cloudflare documents synchronous SQLAlchemy support but calls
-   out serialization/locking for synchronous DB work. Audit every sync session call from
-   async routes and background tasks; implement a safe request-scoped DB execution strategy
-   and test concurrent invocations. Do not rely on a global blocking lock.
-2. **Media storage:** current `src/storage.py` uses boto3, local temporary files, Pillow and
-   subprocess/ffprobe. Replace the boto3 path with a tested R2 binding adapter and remove
-   filesystem/subprocess assumptions. Keep SSRF protections, bounded streaming, MIME checks,
-   size limits and tenant ownership. Video metadata inspection needs a Workers-compatible
-   implementation; do not silently accept uninspected video.
-3. **Publishing worker:** current `src/worker.py` is a long-running polling process. Workers
-   are request/event driven. Port job execution to Queues with durable outbox records,
-   idempotent delivery, retry/dead-letter handling and reconciliation. A queue message must
-   never be treated as proof that a platform post was published.
-4. **Scheduling:** port due-post discovery to Cron Triggers only after the outbox and recovery
-   tests pass. Preserve UTC handling, cancellation, rescheduling, priority and duplicate
-   prevention.
-5. **MCP transport:** verify the existing Python MCP SDK Streamable HTTP transport and
-   OAuth middleware under the Workers ASGI adapter with protocol-level tests.
-6. **OAuth and secrets:** verify JWKS retrieval, token validation, cookies, CSRF, PKCE,
-   callback URLs and all platform OAuth exchanges from the Workers runtime.
-7. **Platform adapters:** verify each of the five providers under Workers networking, timeout,
-   redirect, response-body and upload constraints.
-8. **Dashboard:** verify template/static asset loading and all dashboard flows. Do not drop
-   the existing dashboard during the port.
+**Do not merge into `main` or expose production traffic yet.** Live Cloudflare preview
+runtime verification (with a real PostgreSQL/Hyperdrive instance, R2 bucket, Queues, and
+`pywrangler dev`/preview deployment) is still required because local/CI environments do not
+have provisioned Cloudflare account resources. See [CONTINUATION.md](CONTINUATION.md) for the
+remaining live release gates.
 
 ## Database and free-tier notes
 

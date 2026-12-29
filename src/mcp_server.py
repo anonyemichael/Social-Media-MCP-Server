@@ -25,6 +25,9 @@ from src.db import (
     log_audit,
     utcnow,
 )
+from src.media_inspect import MediaInspectError
+from src.outbox import cancel_pending_outbox_for_post
+from src.r2_storage import NativeR2Storage, R2Error, stage_media_from_url_r2
 from src.security import SSRFBlockedError
 from src.storage import MediaError, S3R2Storage, StorageBackend
 from src.storage import stage_media_from_url as _stage_media
@@ -120,14 +123,25 @@ async def stage_media_from_url(
         owner_sub = current_owner_sub()
         mtype = MediaType(media_type)
         with get_session() as session:
-            staged = await _stage_media(
-                session=session,
-                storage=_get_storage(),
-                source_url=source_url,
-                media_type=mtype,
-                max_bytes=settings.max_media_bytes,
-            )
-            staged.owner_sub = owner_sub
+            storage = _get_storage()
+            if isinstance(storage, NativeR2Storage):
+                staged = await stage_media_from_url_r2(
+                    session=session,
+                    storage=storage,
+                    settings=settings,
+                    owner_sub=owner_sub,
+                    source_url=source_url,
+                    media_type=mtype,
+                )
+            else:
+                staged = await _stage_media(
+                    session=session,
+                    storage=storage,
+                    source_url=source_url,
+                    media_type=mtype,
+                    max_bytes=settings.max_media_bytes,
+                    owner_sub=owner_sub,
+                )
             log_audit(
                 session,
                 AuditActor.MCP_AI,
@@ -150,7 +164,14 @@ async def stage_media_from_url(
                 "height": staged.height,
                 "duration_seconds": staged.duration_seconds,
             }
-    except (SSRFBlockedError, MediaError, ValueError, PermissionError) as exc:
+    except (
+        SSRFBlockedError,
+        MediaError,
+        MediaInspectError,
+        R2Error,
+        ValueError,
+        PermissionError,
+    ) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -468,6 +489,10 @@ def edit_queued_post(
         if new_sched is not None:
             post.scheduled_for_utc = new_sched
             changes["scheduled_for_utc"] = new_sched.isoformat()
+        if changes:
+            cancel_pending_outbox_for_post(
+                session, post.id, reason="post_edited_or_rescheduled"
+            )
 
         log_audit(
             session,
@@ -529,6 +554,8 @@ def approve_or_reject_post(
             }
 
         post.status = QueueStatus.APPROVED if decision == "approve" else QueueStatus.REJECTED
+        if decision == "reject":
+            cancel_pending_outbox_for_post(session, post.id, reason="post_rejected")
         log_audit(
             session,
             AuditActor.MCP_AI,
@@ -761,6 +788,7 @@ def cancel_queued_post(queue_id: str) -> dict[str, Any]:
         previous_status = post.status.value
         post.status = QueueStatus.CANCELLED
         post.error_message = None
+        cancel_pending_outbox_for_post(session, post.id, reason="post_cancelled")
         log_audit(
             session,
             AuditActor.MCP_AI,
