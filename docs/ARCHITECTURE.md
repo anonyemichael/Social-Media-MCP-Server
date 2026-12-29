@@ -20,7 +20,7 @@ Media files are stored in an S3-compatible object store such as Cloudflare R2. T
 5. The worker claims approved posts whose scheduled time has arrived.
 6. The worker publishes through the matching platform adapter and records the outcome.
 
-Keep `DRY_RUN=true` during setup and testing. A dry run is a simulation, not proof that a platform accepted a real post.
+Keep `DRY_RUN=true` during setup and testing. A dry run is a simulation, not proof that a platform accepted a real post. The worker records these jobs with status `simulated`, without a public post URL or publication timestamp.
 
 ## Main components
 
