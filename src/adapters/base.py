@@ -6,7 +6,7 @@ import asyncio
 from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -84,7 +84,9 @@ def raise_for_platform_response(
         return
     message = f"{context} failed (HTTP {resp.status_code})."
     if ambiguous_on_server_error and (resp.status_code == 408 or resp.status_code >= 500):
-        raise PublishOutcomeUnknown(f"{context} returned HTTP {resp.status_code}; outcome is unknown.")
+        raise PublishOutcomeUnknown(
+            f"{context} returned HTTP {resp.status_code}; outcome is unknown."
+        )
     if resp.status_code in {408, 425, 429} or resp.status_code >= 500:
         retry_after: int | None = None
         header = resp.headers.get("Retry-After")
@@ -95,8 +97,10 @@ def raise_for_platform_response(
                 try:
                     retry_at = parsedate_to_datetime(header)
                     if retry_at.tzinfo is None:
-                        retry_at = retry_at.replace(tzinfo=timezone.utc)
-                    retry_after = max(0, int((retry_at - datetime.now(timezone.utc)).total_seconds()))
+                        retry_at = retry_at.replace(tzinfo=UTC)
+                    retry_after = max(
+                        0, int((retry_at - datetime.now(UTC)).total_seconds())
+                    )
                 except (TypeError, ValueError, OverflowError):
                     retry_after = None
         raise TransientPublishError(
