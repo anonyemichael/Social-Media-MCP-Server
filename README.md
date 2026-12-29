@@ -190,6 +190,9 @@ Review `.env.example` for the complete list of supported settings. Do not switch
 - [Architecture](docs/ARCHITECTURE.md)
 - [Deployment Guide](docs/DEPLOYMENT.md)
 - [Analytics and Reporting](docs/ANALYTICS.md)
+- [Tenant Authorization](docs/TENANT_AUTHORIZATION.md)
+- [Platform API Compliance](docs/PLATFORM_COMPLIANCE.md)
+- [Performance and Scalability](docs/PERFORMANCE.md)
 - [Platform API Compliance](docs/PLATFORM_COMPLIANCE.md)
 - Publishing reliability: stale jobs with unknown outcomes require platform verification before retry; delivery is not exactly-once.
 
