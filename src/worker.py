@@ -120,7 +120,12 @@ def claim_due_posts(batch_size: int = 1) -> list[uuid.UUID]:
                 PostQueue.status == QueueStatus.APPROVED,
                 PostQueue.scheduled_for_utc <= now,
             )
-            .order_by(PostQueue.scheduled_for_utc.asc())
+            .order_by(
+                PostQueue.priority.desc(),
+                PostQueue.scheduled_for_utc.asc(),
+                PostQueue.created_at.asc(),
+                PostQueue.id.asc(),
+            )
             .limit(batch_size)
         )
         if dialect == "postgresql":
