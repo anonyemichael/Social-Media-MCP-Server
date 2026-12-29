@@ -658,7 +658,10 @@ def cancel_queued_post(queue_id: str) -> dict[str, Any]:
             stmt = stmt.with_for_update()
         post = session.execute(stmt).scalar_one_or_none()
         if post is None:
-            return {"ok": False, "error": {"code": "not_found", "message": "Queued post was not found."}}
+            return {
+                "ok": False,
+                "error": {"code": "not_found", "message": "Queued post was not found."},
+            }
         if post.status not in {QueueStatus.PENDING_REVIEW, QueueStatus.APPROVED}:
             return {
                 "ok": False,
