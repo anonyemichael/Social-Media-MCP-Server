@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import httpx
 
@@ -236,6 +236,18 @@ class YouTubeAdapter(BaseSocialAdapter):
                 if not upload_uri:
                     raise PermanentPublishError(
                         "YouTube resumable upload init did not return a Location header."
+                    )
+                parsed_upload_uri = urlparse(upload_uri)
+                if (
+                    parsed_upload_uri.scheme != "https"
+                    or parsed_upload_uri.hostname
+                    not in {"www.googleapis.com", "youtube.googleapis.com"}
+                    or parsed_upload_uri.username is not None
+                    or parsed_upload_uri.password is not None
+                    or parsed_upload_uri.port is not None
+                ):
+                    raise PermanentPublishError(
+                        "YouTube returned an invalid resumable upload URL."
                     )
 
                 try:
