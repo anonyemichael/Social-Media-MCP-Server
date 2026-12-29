@@ -1,6 +1,6 @@
 import pytest
 
-from cloudflare.runtime_config import build_settings_values, normalize_hyperdrive_url
+from runtime_config import build_settings_values, normalize_hyperdrive_url
 
 
 @pytest.mark.parametrize(
