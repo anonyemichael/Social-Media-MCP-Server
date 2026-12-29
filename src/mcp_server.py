@@ -11,6 +11,7 @@ from mcp.server.mcpserver import MCPServer
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from src.analytics_tools import register_analytics_tools
 from src.config import get_settings
 from src.db import (
     AuditActor,
@@ -768,3 +769,7 @@ def cancel_queued_post(queue_id: str) -> dict[str, Any]:
             details={"previous_status": previous_status},
         )
         return {"ok": True, "queue_id": str(post.id), "status": post.status.value}
+
+
+# Keep platform analytics handlers isolated from the core publishing workflow.
+register_analytics_tools(mcp)
