@@ -8,7 +8,12 @@ import httpx
 import pytest
 import respx
 
-from src.adapters.base import PermanentPublishError, TransientPublishError, raise_for_platform_response
+from src.adapters.base import (
+    PermanentPublishError,
+    PublishOutcomeUnknown,
+    TransientPublishError,
+    raise_for_platform_response,
+)
 from src.adapters.instagram import InstagramAdapter
 from src.adapters.linkedin import LinkedInAdapter
 from src.adapters.tiktok import TikTokAdapter
@@ -224,3 +229,11 @@ def test_platform_retry_after_and_timeout_classification() -> None:
 
     with pytest.raises(PermanentPublishError):
         raise_for_platform_response(httpx.Response(403), "X publish")
+
+
+    with pytest.raises(PublishOutcomeUnknown):
+        raise_for_platform_response(
+            httpx.Response(503),
+            "X create tweet",
+            ambiguous_on_server_error=True,
+        )
