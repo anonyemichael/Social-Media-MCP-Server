@@ -4,8 +4,8 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import httpx
-import src.analytics as analytics_module
 
+import src.analytics as analytics_module
 from src.analytics import _request, _result, collect_post_metrics
 from src.db import (
     AnalyticsSnapshot,
