@@ -45,13 +45,15 @@ def backoff_seconds(
 ) -> int:
     """Return capped exponential backoff with jitter and provider Retry-After support."""
     delay = min(3600, 30 * (4 ** max(0, retry_count - 1)))
+    if jitter:
+        delay = int(delay * random.uniform(0.8, 1.2))
     if retry_after_seconds is not None:
         delay = max(delay, min(3600, retry_after_seconds))
-    return max(1, int(delay * random.uniform(0.8, 1.2))) if jitter else delay
+    return max(1, min(3600, delay))
 
 
 def recover_stale_publishing(settings: Settings) -> int:
-    """Reset posts stuck in 'publishing' past PUBLISHING_STALE_MINUTES."""
+    """Move stale publishing jobs to manual reconciliation without blind retries."""
     cutoff = utcnow() - timedelta(minutes=settings.publishing_stale_minutes)
     recovered = 0
     with get_session() as session:
@@ -76,7 +78,10 @@ def recover_stale_publishing(settings: Settings) -> int:
                 AuditActor.WORKER,
                 action,
                 queue_id=post.id,
-                details={"retry_count": post.retry_count, "stale_after_minutes": settings.publishing_stale_minutes},
+                details={
+                    "retry_count": post.retry_count,
+                    "stale_after_minutes": settings.publishing_stale_minutes,
+                },
             )
             recovered += 1
     return recovered
