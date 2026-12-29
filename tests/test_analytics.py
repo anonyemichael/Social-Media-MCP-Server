@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 
 import src.analytics as analytics_module
+from src.adapters.linkedin import LinkedInAdapter
 from src.analytics import _request, _result, collect_post_metrics
 from src.db import (
     AnalyticsSnapshot,
@@ -154,7 +156,7 @@ async def test_linkedin_member_analytics_maps_only_returned_counts(test_settings
         "test-token",
         "urn:li:share:123456",
         None,
-        test_settings,
+        test_settings.model_copy(update={"linkedin_analytics_enabled": True}),
         transport=httpx.MockTransport(handler),
     )
     assert result["status"] == "available"
@@ -162,3 +164,13 @@ async def test_linkedin_member_analytics_maps_only_returned_counts(test_settings
     assert result["metrics"]["clicks"] == 7
     assert result["metrics"]["profile_views"] == 7
     assert len(calls) == 11
+
+
+def test_linkedin_analytics_scope_is_opt_in(test_settings):
+    adapter = LinkedInAdapter(test_settings)
+    url = adapter.build_auth_url("state", "challenge", "https://example.com/callback")
+    assert "r_member_postAnalytics" not in parse_qs(urlparse(url).query)["scope"][0]
+
+    enabled = LinkedInAdapter(test_settings.model_copy(update={"linkedin_analytics_enabled": True}))
+    enabled_url = enabled.build_auth_url("state", "challenge", "https://example.com/callback")
+    assert "r_member_postAnalytics" in parse_qs(urlparse(enabled_url).query)["scope"][0]

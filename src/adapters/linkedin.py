@@ -28,7 +28,7 @@ API_BASE = "https://api.linkedin.com/rest"
 
 class LinkedInAdapter(BaseSocialAdapter):
     platform = Platform.LINKEDIN
-    scopes = ("openid", "profile", "w_member_social", "r_member_postAnalytics")
+    scopes = ("openid", "profile", "w_member_social")
 
     @staticmethod
     def _validated_upload_url(value: str) -> str:
@@ -64,7 +64,10 @@ class LinkedInAdapter(BaseSocialAdapter):
             "client_id": self.settings.linkedin_client_id,
             "redirect_uri": redirect_uri,
             "state": state,
-            "scope": " ".join(self.scopes),
+            "scope": " ".join(
+                self.scopes
+                + (("r_member_postAnalytics",) if self.settings.linkedin_analytics_enabled else ())
+            ),
         }
         return f"{AUTH_URL}?{urlencode(params)}"
 

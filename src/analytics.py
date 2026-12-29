@@ -250,7 +250,16 @@ async def collect_post_metrics(
             return _result(platform, mapped, reason=None)
 
         if platform == Platform.LINKEDIN:
-            if post_id.startswith("urn:li:share:"):
+            if not settings.linkedin_analytics_enabled:
+                return _result(
+                    platform, {}, status="unavailable",
+                    reason=(
+                        "LinkedIn analytics are disabled until Community Management API access "
+                        "is approved. Set LINKEDIN_ANALYTICS_ENABLED=true and reconnect "
+                        "the account."
+                    ),
+                )
+            if post_id.startswith("urn:li:share:")
                 entity = f"(share:{post_id})"
             elif post_id.startswith("urn:li:ugcPost:"):
                 entity = f"(ugc:{post_id})"

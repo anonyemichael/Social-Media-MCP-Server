@@ -61,6 +61,7 @@ class Settings(BaseSettings):
     tiktok_upload_mode: Literal["FILE_UPLOAD", "PULL_FROM_URL"] = "FILE_UPLOAD"
     tiktok_verified_domain: str = ""
     linkedin_api_version: str = "202611"
+    linkedin_analytics_enabled: bool = False
     meta_graph_api_version: str = "v27.0"
 
     youtube_client_id: str = ""

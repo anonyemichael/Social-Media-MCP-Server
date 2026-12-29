@@ -27,7 +27,7 @@ are capped at 200 rows. Repeated refreshes create additional historical snapshot
 | Instagram | Instagram Graph API media insights: views, reach, likes, comments, shares, saves and total interactions when returned | Requests `instagram_manage_insights`; Meta app review/account eligibility applies. Existing accounts must reconnect to grant the new scope. |
 | TikTok | TikTok video list: views, likes, comments and shares | Requests `video.list`; app approval and reauthorization may be required. Pagination is cursor-based and bounded to 10 pages per post lookup. |
 | X | X API v2 public metrics: likes, reposts, replies, quotes and bookmarks | Uses only `public_metrics`. Impressions, link clicks and profile clicks are deliberately omitted because they require non-public/organic analytics access not guaranteed by the current app tier. |
-| LinkedIn | Member Creator Post Analytics: impressions, reach, reshares, reactions, comments, saves, sends, link clicks, premium CTA clicks, follower gains and profile views when returned | Requests `r_member_postAnalytics`; Community Management API access and member consent are required. Unsupported metrics remain absent. |
+| LinkedIn | Member Creator Post Analytics: impressions, reach, reshares, reactions, comments, saves, sends, link clicks, premium CTA clicks, follower gains and profile views when returned | Requests `r_member_postAnalytics` only when `LINKEDIN_ANALYTICS_ENABLED=true`; Community Management API access and member consent are required. Enable it only after approval, then reconnect LinkedIn accounts. Unsupported metrics remain absent. |
 
 Provider metrics vary by post type, account type, API version, and app approval. Missing fields
 remain absent. A provider 401/403/404 produces an `unavailable` snapshot; other terminal
@@ -52,3 +52,6 @@ append-only snapshot table and indexes for account/post date-range reporting. Ru
 ## Pagination
 
 The refresh tool accepts an offset from 0 to 5000 and a page size from 1 to 50. The report tool accepts an offset from 0 to 5000 and a page size from 1 to 200. Both return `next_offset` when another page exists. TikTok's provider lookup separately uses cursor pagination with a hard cap of 10 pages per post.
+
+
+LinkedIn analytics are opt-in to avoid requesting an unapproved OAuth permission from users. Configure `LINKEDIN_ANALYTICS_ENABLED=true` only after the LinkedIn app has Community Management API access; existing LinkedIn connections must reconnect to grant the additional member-consent scope.
